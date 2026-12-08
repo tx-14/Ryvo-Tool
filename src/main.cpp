@@ -205,7 +205,7 @@ static void LoadConfig()
     if (!GetModuleFileNameA(g_self, path, MAX_PATH)) return;
     char* p = strrchr(path, '\\');
     if (p) p[1] = 0; else path[0] = 0;
-    strncat(path, "XAdyoGraphico.ini", MAX_PATH - strlen(path) - 1);
+    strncat(path, "tx14Graphico.ini", MAX_PATH - strlen(path) - 1);
 
     g_cfg.bias             = IniFloat("graphics", "Bias",              g_cfg.bias, path);
     g_cfg.uiBias           = IniFloat("graphics", "UIBias",            g_cfg.uiBias, path);

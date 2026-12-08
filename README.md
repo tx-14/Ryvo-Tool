@@ -49,7 +49,7 @@ packaged as a `dinput8.dll` proxy. Developed by **tx14**.
 ## Install
 
 1. Close BlueStacks completely.
-2. Copy `dinput8.dll` and `XAdyoGraphico.ini` next to `HD-Player.exe`
+2. Copy `dinput8.dll` and `tx14Graphico.ini` next to `HD-Player.exe`
    (e.g. `C:\Program Files\BlueStacks_msi5\`) — **never** into `System32`.
 3. Start BlueStacks. The INI is read at DLL load; restart after editing it.
 4. Log file: `XAdyoGraphico.log` next to the DLL.
