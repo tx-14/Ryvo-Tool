@@ -21,3 +21,9 @@ backup*/
 T1HAA-Graphics-Boost-*.zip
 free_boost*.zip
 
+build32/
+
+
+# local user profiles (not part of the repo)
+profiles/
+

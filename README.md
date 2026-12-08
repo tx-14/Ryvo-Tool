@@ -46,6 +46,22 @@ packaged as a `dinput8.dll` proxy. Developed by **tx14**.
   fps/swaps, textures per tier, `msaaSeen/msaaClamped`, input filters,
   `net:` connects/sends/small sends/nodelay applied, max frame gap.
 
+## Choose your download
+
+Two builds of the same `dinput8.dll` ship in each release — identical code
+and features, different tuning in `tx14Graphico.ini`:
+
+| Download | For which device? | Tuning |
+|---|---|---|
+| `free_boostv1.0.0.zip` (**standard**) | Weak devices: integrated Intel HD/UHD, old entry GPUs (e.g. GT 730 / GeForce 210), ~8 GB RAM | `Bias=2.25`, `BiasLarge=2.75`, MSAA clamped off, aniso clamped to 1x, cheap mips — maximum FPS |
+| `free_boostv1.0.0_strong.zip` (**strong**) | Powerful devices: modern dedicated GPU (GTX 1650 / RTX / RX 5500 or better), 16 GB+ RAM | `Bias=1.0`, `BiasLarge=1.5`, `MinTexSize=512`, aniso & trilinear kept, MSAA left to the game — near-original quality with the input/network trims |
+
+Both zips contain the same `dinput8.dll` binary; only the bundled
+`tx14Graphico.ini` tuning differs. You can also copy either profile from
+the `profiles/` folder in this repository at any time. The two profiles
+are stored as `profiles/tx14Graphico_standard.ini` and
+`profiles/tx14Graphico_strong.ini`.
+
 ## Install
 
 1. Close BlueStacks completely.
@@ -53,6 +69,18 @@ packaged as a `dinput8.dll` proxy. Developed by **tx14**.
    (e.g. `C:\Program Files\BlueStacks_msi5\`) — **never** into `System32`.
 3. Start BlueStacks. The INI is read at DLL load; restart after editing it.
 4. Log file: `XAdyoGraphico.log` next to the DLL.
+
+## Compatibility — which download?
+
+| Package | Architecture | Renderer | Config | Notes |
+|---|---|---|---|---|
+| `free_boostv1.0.0.zip` | **64-bit** | OpenGL (AGA/GL) | Standard (`Bias=2.25`) | Default for BlueStacks 5 Pie64 on 64-bit Windows |
+| `free_boostv1.0.0_x86.zip` | **32-bit (x86)** | OpenGL | Standard | For 32-bit apps/BlueStacks 32-bit only — **never** mix architectures (`0xc000007b`) |
+| `free_boostv1.0.0_dxvk.zip` | 64-bit | DirectX / Vulkan modes | Standard | Same DLL: input + network features work in every mode; **OpenGL graphics features are inactive** under DX/Vulkan (use OpenGL mode for full effect) |
+| `free_boostv1.0.0_strong_pc.zip` | 64-bit | OpenGL | **Strong preset** (`Bias=1.0`, MSAA/aniso kept) | Same DLL, quality-first INI for discrete GPUs (≥4 GB VRAM, 16 GB+ RAM) |
+
+All packages contain `dinput8.dll` + `tx14Graphico.ini`. The DLL file
+name itself never changes (the proxy must be named `dinput8.dll`).
 
 ## Config
 
