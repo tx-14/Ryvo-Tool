@@ -1,0 +1,14 @@
+LIBRARY dinput8
+EXPORTS
+    DirectInput8Create
+    DllCanUnloadNow
+    DllGetClassObject
+    DllRegisterServer
+    DllUnregisterServer
+    GetdfDIJoystick
+    proxy_DirectInput8Create = DirectInput8Create
+    proxy_DllCanUnloadNow = DllCanUnloadNow
+    proxy_DllGetClassObject = DllGetClassObject
+    proxy_DllRegisterServer = DllRegisterServer
+    proxy_DllUnregisterServer = DllUnregisterServer
+    proxy_GetdfDIJoystick = GetdfDIJoystick

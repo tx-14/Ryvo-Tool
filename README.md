@@ -1,0 +1,130 @@
+# T1HAA Graphics Boost v1.0.0
+
+Graphics + input + network latency tuning for BlueStacks (Free Fire),
+packaged as a `dinput8.dll` proxy. Developed by **t1_haa**.
+
+- GitHub: https://github.com/t1haaa
+- Discord: https://discord.gg/gXu2uyXFx
+
+> A from-scratch rebuild of the emulator "graphics reduction" idea:
+> forward the real system `dinput8.dll` and hook OpenGL to cut rendering
+> cost (higher FPS, less distortion) while stabilizing mouse aim and
+> trimming host-socket latency.
+
+## Features (v1.0.0)
+
+- **dinput8 proxy** — loads the real `%SystemRoot%\System32\dinput8.dll`
+  and forwards all six exports.
+- **Selective LOD bias** (applied once per texture at creation):
+  - `min(w,h) >= LargeTexSize` → `BiasLarge` (default 2.75)
+  - `min(w,h) >= MinTexSize` → `Bias` (default 2.25)
+  - smaller (UI/HUD/fonts/icons) → `UIBias` (default 0 = sharp)
+  - hooked entry points: `glTexImage2D`, `glCompressedTexImage2D`,
+    `glTexStorage2D` (incl. runtime-resolved via `wglGetProcAddress`).
+- **MSAA completely off** — legacy `GL_MULTISAMPLE` blocked and forced off,
+  plus multisample renderbuffer/texture allocations clamped to 1 sample
+  (`glRenderbufferStorageMultisample[EXT]`, `glTexImage2DMultisample[Array]`).
+- Anisotropic filtering clamped to 1x, trilinear → bilinear mips,
+  dither/polygon/line/point smoothing off.
+- Fog & lighting kept **on** by default (keeps scene depth/colors).
+- **Mouse input stabilizer** (legitimate, symmetric X/Y delta filter) —
+  BlueStacks aims via polled `GetCursorPos` (qwindows), `WM_MOUSEMOVE`
+  and possibly Raw Input; all three paths are filtered before they become
+  touch swipes: spike clamp → deadzone → EMA smoothing, with snap on
+  teleports/pointer-lock warps and resync after idle. No aim assist,
+  no recoil logic, no target tracking. `Enabled=0` = perfect pass-through.
+- **Network latency trim** — `TCP_NODELAY` attempted on host-process sockets
+  after connect (small packets are not held by Nagle) plus 1 ms timer
+  resolution (`timeBeginPeriod(1)`). Counters always log; the log shows how
+  many sockets actually accepted `TCP_NODELAY` (BlueStacks' engine sockets
+  reject it in testing, so expect `nodelayApplied` to stay 0 there — the
+  feature is a harmless no-op on such sockets). Payloads are never modified
+  or delayed; only connection/send counters are logged. Physical ping to the
+  game server cannot go below the route RTT — this removes added
+  jitter/delay only (timer resolution + reduced render/CPU load).
+- Live counters in `XAdyoGraphico.log` every `StatsSec` seconds:
+  fps/swaps, textures per tier, `msaaSeen/msaaClamped`, input filters,
+  `net:` connects/sends/small sends/nodelay applied, max frame gap.
+
+## Install
+
+1. Close BlueStacks completely.
+2. Copy `dinput8.dll` and `XAdyoGraphico.ini` next to `HD-Player.exe`
+   (e.g. `C:\Program Files\BlueStacks_msi5\`) — **never** into `System32`.
+3. Start BlueStacks. The INI is read at DLL load; restart after editing it.
+4. Log file: `XAdyoGraphico.log` next to the DLL.
+
+## Config
+
+### `[graphics]`
+| Key | Default | Meaning |
+|---|---|---|
+| `Bias` | `2.25` | LOD bias for world textures |
+| `BiasLarge` | `2.75` | LOD bias for huge textures (≥ `LargeTexSize`) |
+| `LargeTexSize` | `1024` | min side for the large tier |
+| `MinTexSize` | `256` | min side for the world tier |
+| `UIBias` | `0.0` | LOD bias for UI textures (0 = sharp) |
+| `DisableMsaaClamp` | `1` | clamp multisample allocations to 1 sample |
+| `DisableMultisample` | `1` | block legacy `GL_MULTISAMPLE` |
+| `DisableAniso` | `1` | clamp anisotropic filtering to 1x |
+| `CheapMips` | `1` | trilinear → bilinear mips |
+| `DisableDither` / `DisableSmoothing` | `1` / `1` | state blocks (forced off) |
+| `DisableFog` / `DisableLighting` | `0` / `0` | keep scene depth (1 = block) |
+| `Nearest` | `0` | force `GL_NEAREST` (normally off) |
+| `SamplerBias` | `0` | also bias sampler objects (only if log shows binds) |
+| `StatsSec` | `5` | seconds between stats lines |
+
+### `[input]`
+| Key | Default | Meaning |
+|---|---|---|
+| `Enabled` | `1` | master switch (0 = pass-through) |
+| `Deadzone` | `0` | per-axis deltas ≤ this are zeroed (counts) |
+| `Smooth` | `0.03` | EMA smoothing 0..0.95 (higher = smoother, more lag) |
+| `SpikeClamp` | `0` | clamp single-event deltas to ±this (0 = off) |
+| `CursorFilter` | `1` | filter `GetCursorPos` polls (qwindows only) |
+| `WmFilter` | `1` | filter `WM_MOUSEMOVE` |
+| `CursorSnap` | `400` | jump (px) that snaps reported = real |
+| `CursorResyncMs` | `600` | idle ms after which the next poll snaps to real |
+| `LogStats` | `1` | input counters in the log |
+
+### `[network]`
+| Key | Default | Meaning |
+|---|---|---|
+| `Enabled` | `1` | master switch for NoDelay + timer resolution |
+| `NoDelay` | `1` | `TCP_NODELAY` after connect |
+| `TimerRes` | `1` | `timeBeginPeriod(1)` while loaded |
+| `PriorityBoost` | `0` | also raise process priority to High |
+| `LogStats` | `1` | `net:` counters in the log |
+
+Presets: Balanced (defaults above) · Performance gain (`Bias=2.5`,
+`BiasLarge=3.0`) · Quality (`Bias=1.75`, `BiasLarge=2.25`,
+`DisableMsaaClamp=0`).
+
+## Build
+
+Uses the portable w64devkit (MinGW) toolchain + MinHook sources under
+`%TEMP%\opencode\toolchain` (adjust paths in `build.ps1` if yours differ):
+
+```
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
+Output: `dinput8.dll` (x64, version info 1.0.0.0 embedded).
+
+Tests: `test\inputtest.exe` (filter unit tests) and `test\gltest.exe`
+(WGL harness: selective bias tiers, aniso clamp, mip downgrade, dither/fog
+state, MSAA clamp 4→1, TCP_NODELAY after connect).
+
+## Safety
+
+- **Unsigned** injected DLL — antivirus/anti-cheat may flag it.
+- Modifying a game/emulator may violate terms of service and lead to bans.
+  Test on a non-critical account first and keep backups.
+- No network payloads are altered; the DLL only reads its INI and appends
+  a log file. Winsock hooks only count traffic and set `TCP_NODELAY`.
+
+## Author
+
+**t1_haa** — GitHub: https://github.com/t1haaa · Discord: https://discord.gg/gXu2uyXFx
+
+License: MIT (see `LICENSE`).

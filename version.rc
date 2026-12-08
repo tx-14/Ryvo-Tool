@@ -1,0 +1,32 @@
+// T1HAA Graphics Boost - version resource (v1.0.0)
+#include <windows.h>
+
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS 0x40004
+FILETYPE 0x2
+FILESUBTYPE 0x0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "t1_haa"
+            VALUE "FileDescription", "T1HAA Graphics Boost"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "InternalName", "dinput8.dll"
+            VALUE "LegalCopyright", "Copyright (c) 2026 t1_haa"
+            VALUE "OriginalFilename", "dinput8.dll"
+            VALUE "ProductName", "T1HAA Graphics Boost"
+            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "Comments", "Developer: t1_haa | GitHub: https://github.com/t1haaa | Discord: https://discord.gg/gXu2uyXFx"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

@@ -1,0 +1,22 @@
+# secrets
+api.txt
+*.pem
+*.key
+
+# build output
+build/
+*.o
+*.exe
+dinput8.dll
+
+# runtime / logs
+*.log
+release/
+
+# backups / misc
+backup*/
+*.bak
+
+# release packages (uploaded as GitHub Release assets)
+T1HAA-Graphics-Boost-*.zip
+
