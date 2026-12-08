@@ -1,4 +1,4 @@
-# T1HAA Graphics Boost v1.0.0
+# T1HAA Graphics Boost v1.0.5
 
 Graphics + input + network latency tuning for BlueStacks (Free Fire),
 packaged as a `dinput8.dll` proxy. Developed by **tx14**.
@@ -11,13 +11,13 @@ packaged as a `dinput8.dll` proxy. Developed by **tx14**.
 > cost (higher FPS, less distortion) while stabilizing mouse aim and
 > trimming host-socket latency.
 
-## Features (v1.0.0)
+## Features (v1.0.5)
 
 - **dinput8 proxy** — loads the real `%SystemRoot%\System32\dinput8.dll`
   and forwards all six exports.
 - **Selective LOD bias** (applied once per texture at creation):
-  - `min(w,h) >= LargeTexSize` → `BiasLarge` (default 2.75)
-  - `min(w,h) >= MinTexSize` → `Bias` (default 2.25)
+  - `min(w,h) >= LargeTexSize` → `BiasLarge` (default 3.25)
+  - `min(w,h) >= MinTexSize` → `Bias` (default 2.85)
   - smaller (UI/HUD/fonts/icons) → `UIBias` (default 0 = sharp)
   - hooked entry points: `glTexImage2D`, `glCompressedTexImage2D`,
     `glTexStorage2D` (incl. runtime-resolved via `wglGetProcAddress`).
@@ -42,6 +42,23 @@ packaged as a `dinput8.dll` proxy. Developed by **tx14**.
   or delayed; only connection/send counters are logged. Physical ping to the
   game server cannot go below the route RTT — this removes added
   jitter/delay only (timer resolution + reduced render/CPU load).
+- **Adaptive bias governor** (`Adaptive=1` in shipped INI) — raises the
+  effective world/large LOD bias in +0.25 steps while fps is below
+  `AdaptiveMinFps` (up to `AdaptiveMaxBias`) and eases it back when fps
+  recovers; UI textures are never touched.
+- **Time-weighted smoothing + calibration gains** — EMA weight adapts to
+  the real time between input events (`dt`), and `HGain`/`VGain` provide
+  static per-axis calibration (default 1.0 = neutral).
+- **Low-latency input mode** (`LowLatency`) — effective smoothing forced
+  to 0 for fastest pickup, input-calling threads raised to AboveNormal
+  once, and background INI/window scans throttled.
+- **Hot-reload config** — editing `tx14Graphico.ini` applies within
+  ~0.5–2 s without restarting the emulator (timer toggle included).
+- **Session summary** — on normal emulator exit the DLL writes
+  `tx14_session_stats.json` (avg/max fps, swaps, texture and MSAA totals)
+  next to `HD-Player.exe` for before/after comparisons.
+- **Smart installer** — `install.ps1` detects the emulator architecture,
+  backs up existing files, verifies the copied DLL hash, and can uninstall.
 - Live counters in `XAdyoGraphico.log` every `StatsSec` seconds:
   fps/swaps, textures per tier, `msaaSeen/msaaClamped`, input filters,
   `net:` connects/sends/small sends/nodelay applied, max frame gap.
@@ -53,31 +70,29 @@ and features, different tuning in `tx14Graphico.ini`:
 
 | Download | For which device? | Tuning |
 |---|---|---|
-| `free_boost-v1.0.0-x64-OpenGL-Standard-Bluestacks5.zip` (**standard**) | Weak devices: integrated Intel HD/UHD, old entry GPUs (e.g. GT 730 / GeForce 210), ~8 GB RAM | `Bias=2.25`, `BiasLarge=2.75`, MSAA clamped off, aniso clamped to 1x, cheap mips — maximum FPS |
-| `free_boostv1.0.0_strong.zip` (**strong**) | Powerful devices: modern dedicated GPU (GTX 1650 / RTX / RX 5500 or better), 16 GB+ RAM | `Bias=1.0`, `BiasLarge=1.5`, `MinTexSize=512`, aniso & trilinear kept, MSAA left to the game — near-original quality with the input/network trims |
+| `free_boost-v1.0.5-x64-OpenGL-Standard-Bluestacks5.zip` (**standard**) | Weak devices: integrated Intel HD/UHD, old entry GPUs (e.g. GT 730 / GeForce 210), ~8 GB RAM | `Bias=2.85`, `BiasLarge=3.25`, MSAA clamped off, aniso clamped to 1x, cheap mips — maximum FPS |
+| `free_boost-v1.0.5-x64-OpenGL-StrongPC-DiscreteGPU.zip` (**strong**) | Powerful devices: modern dedicated GPU (GTX 1650 / RTX / RX 5500 or better), 16 GB+ RAM | `Bias=1.0`, `BiasLarge=1.5`, `MinTexSize=256`, aniso & trilinear kept, MSAA left to the game — near-original quality with the input/network trims |
 
 Both zips contain the same `dinput8.dll` binary; only the bundled
-`tx14Graphico.ini` tuning differs. You can also copy either profile from
-the `profiles/` folder in this repository at any time. The two profiles
-are stored as `profiles/tx14Graphico_standard.ini` and
-`profiles/tx14Graphico_strong.ini`.
+`tx14Graphico.ini` tuning differs (`variants/strong-pc/tx14Graphico.ini`
+holds the strong preset in this repository).
 
 ## Install
 
 1. Close BlueStacks completely.
 2. Copy `dinput8.dll` and `tx14Graphico.ini` next to `HD-Player.exe`
    (e.g. `C:\Program Files\BlueStacks_msi5\`) — **never** into `System32`.
-3. Start BlueStacks. The INI is read at DLL load; restart after editing it.
+3. Start BlueStacks. Config hot-reloads when the INI changes on disk.
 4. Log file: `XAdyoGraphico.log` next to the DLL.
 
 ## Compatibility — which download?
 
 | Package | Architecture | Renderer | Config | Notes |
 |---|---|---|---|---|
-| `free_boost-v1.0.0-x64-OpenGL-Standard-Bluestacks5.zip` | **64-bit** | OpenGL (AGA/GL) | Standard (`Bias=2.25`) | Default for BlueStacks 5 Pie64 on 64-bit Windows |
-| `free_boost-v1.0.0-x86-32bit-OpenGL-Standard.zip` | **32-bit (x86)** | OpenGL | Standard | For 32-bit apps/BlueStacks 32-bit only — **never** mix architectures (`0xc000007b`) |
-| `free_boost-v1.0.0-x64-DirectX-Vulkan-InputNetwork.zip` | 64-bit | DirectX / Vulkan modes | Standard | Same DLL: input + network features work in every mode; **OpenGL graphics features are inactive** under DX/Vulkan (use OpenGL mode for full effect) |
-| `free_boost-v1.0.0-x64-OpenGL-StrongPC-DiscreteGPU.zip` | 64-bit | OpenGL | **Strong preset** (`Bias=1.0`, MSAA/aniso kept) | Same DLL, quality-first INI for discrete GPUs (≥4 GB VRAM, 16 GB+ RAM) |
+| `free_boost-v1.0.5-x64-OpenGL-Standard-Bluestacks5.zip` | **64-bit** | OpenGL (AGA/GL) | Standard (`Bias=2.85`, adaptive on) | Default for BlueStacks 5 Pie64 on 64-bit Windows |
+| `free_boost-v1.0.5-x86-32bit-OpenGL-Standard.zip` | **32-bit (x86)** | OpenGL | Standard | For 32-bit apps/BlueStacks 32-bit only — **never** mix architectures (`0xc000007b`) |
+| `free_boost-v1.0.5-x64-DirectX-Vulkan-InputNetwork.zip` | 64-bit | DirectX / Vulkan modes | Standard | Same DLL: input + network features work in every mode; **OpenGL graphics features are inactive** under DX/Vulkan (use OpenGL mode for full effect) |
+| `free_boost-v1.0.5-x64-OpenGL-StrongPC-DiscreteGPU.zip` | 64-bit | OpenGL | **Strong preset** (`Bias=1.0`, MSAA/aniso kept) | Same DLL, quality-first INI for discrete GPUs (≥4 GB VRAM, 16 GB+ RAM) |
 
 All packages contain `dinput8.dll` + `tx14Graphico.ini`. The DLL file
 name itself never changes (the proxy must be named `dinput8.dll`).
@@ -87,12 +102,15 @@ name itself never changes (the proxy must be named `dinput8.dll`).
 ### `[graphics]`
 | Key | Default | Meaning |
 |---|---|---|
-| `Bias` | `2.25` | LOD bias for world textures |
-| `BiasLarge` | `2.75` | LOD bias for huge textures (≥ `LargeTexSize`) |
-| `LargeTexSize` | `1024` | min side for the large tier |
+| `Bias` | `2.85` | LOD bias for world textures |
+| `BiasLarge` | `3.25` | LOD bias for huge textures (≥ `LargeTexSize`) |
+| `LargeTexSize` | `768` | min side for the large tier |
 | `MinTexSize` | `256` | min side for the world tier |
 | `UIBias` | `0.0` | LOD bias for UI textures (0 = sharp) |
 | `DisableMsaaClamp` | `1` | clamp multisample allocations to 1 sample |
+| `Adaptive` | `1` | adaptive bias governor (raise bias when fps is low) |
+| `AdaptiveMinFps` | `50` | fps threshold for the governor |
+| `AdaptiveMaxBias` | `3.25` | ceiling for world-tier effective bias |
 | `DisableMultisample` | `1` | block legacy `GL_MULTISAMPLE` |
 | `DisableAniso` | `1` | clamp anisotropic filtering to 1x |
 | `CheapMips` | `1` | trilinear → bilinear mips |
@@ -107,7 +125,9 @@ name itself never changes (the proxy must be named `dinput8.dll`).
 |---|---|---|
 | `Enabled` | `1` | master switch (0 = pass-through) |
 | `Deadzone` | `0` | per-axis deltas ≤ this are zeroed (counts) |
-| `Smooth` | `0.03` | EMA smoothing 0..0.95 (higher = smoother, more lag) |
+| `Smooth` | `0.05` | EMA smoothing 0..0.95 (higher = smoother, more lag; forced 0 under LowLatency) |
+| `HGain` / `VGain` | `1.0` / `1.0` | per-axis calibration gains (1.0 = neutral) |
+| `LowLatency` | `1` | fastest pickup: no smoothing delay, AboveNormal input threads, throttled background scans |
 | `SpikeClamp` | `0` | clamp single-event deltas to ±this (0 = off) |
 | `CursorFilter` | `1` | filter `GetCursorPos` polls (qwindows only) |
 | `WmFilter` | `1` | filter `WM_MOUSEMOVE` |
@@ -118,15 +138,15 @@ name itself never changes (the proxy must be named `dinput8.dll`).
 ### `[network]`
 | Key | Default | Meaning |
 |---|---|---|
-| `Enabled` | `1` | master switch for NoDelay + timer resolution |
+| `Enabled` | `0` | install network hooks (NoDelay+counters); timer is controlled by `TimerRes` alone |
 | `NoDelay` | `1` | `TCP_NODELAY` after connect |
 | `TimerRes` | `1` | `timeBeginPeriod(1)` while loaded |
 | `PriorityBoost` | `0` | also raise process priority to High |
 | `LogStats` | `1` | `net:` counters in the log |
 
-Presets: Balanced (defaults above) · Performance gain (`Bias=2.5`,
-`BiasLarge=3.0`) · Quality (`Bias=1.75`, `BiasLarge=2.25`,
-`DisableMsaaClamp=0`).
+Presets: Balanced (defaults above) · Performance gain (`Bias=3.0`,
+`BiasLarge=3.5`) · Quality (`Bias=1.75`, `BiasLarge=2.25`,
+`DisableMsaaClamp=0`) · Strong PC zip (quality-first INI).
 
 ## Build
 
@@ -137,7 +157,7 @@ Uses the portable w64devkit (MinGW) toolchain + MinHook sources under
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-Output: `dinput8.dll` (x64, version info 1.0.0.0 embedded).
+Output: `dinput8.dll` (x64, version info 1.0.5.0 embedded).
 
 Tests: `test\inputtest.exe` (filter unit tests) and `test\gltest.exe`
 (WGL harness: selective bias tiers, aniso clamp, mip downgrade, dither/fog

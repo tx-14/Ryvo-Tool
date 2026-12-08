@@ -1,11 +1,11 @@
-// T1HAA Graphics Boost - version resource (v1.0.0)
+// T1HAA Graphics Boost - version resource (v1.0.5)
 #include <windows.h>
 
 LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 
 1 VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION 1,0,5,0
+PRODUCTVERSION 1,0,5,0
 FILEOS 0x40004
 FILETYPE 0x2
 FILESUBTYPE 0x0
@@ -16,12 +16,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "tx14"
             VALUE "FileDescription", "T1HAA Graphics Boost"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", "1.0.5.0"
             VALUE "InternalName", "dinput8.dll"
             VALUE "LegalCopyright", "Copyright (c) 2026 tx14"
             VALUE "OriginalFilename", "dinput8.dll"
             VALUE "ProductName", "T1HAA Graphics Boost"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", "1.0.5.0"
             VALUE "Comments", "Developer: tx14 | GitHub: https://github.com/tx-14 | Discord: https://discord.gg/gXu2uyXFx"
         END
     END

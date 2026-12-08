@@ -1,13 +1,18 @@
 // Mouse delta stabilizer (pure, testable, no Windows dependencies).
 //
 // IMPORTANT SCOPE:
-//   * Only symmetric horizontal/vertical delta filtering.
+//   * Symmetric horizontal/vertical delta filtering plus optional static
+//     per-axis calibration gains (user-set, default neutral 1.0).
 //   * No target logic, no auto-aim, no recoil compensation, no Y-only tricks.
 //   * When cfg.enabled == false the delta is returned untouched.
 //
-// Filter order: spike clamp -> deadzone -> smoothing.
+// Filter order: axis gain -> spike clamp -> deadzone -> smoothing.
 //   * EMA smoothing removes high-frequency jitter; steady motion is preserved;
 //     quickly changing motion incurs a brief smoothing lag.
+//   * Optional dtMs makes the EMA time-weighted (a^(dt/16.7ms)) so smoothing
+//     is consistent across polling rates; dtMs==0 keeps legacy per-event EMA.
+//   * gainX/gainY are static per-axis calibration gains (1.0 = neutral),
+//     applied to the delta before clamp/deadzone/smoothing.
 
 #pragma once
 
@@ -18,6 +23,8 @@ struct InputFilterCfg {
     int   deadzone   = 0;      // counts; per-axis |delta| <= deadzone -> 0
     float smooth     = 0.0f;   // 0.0 = off, up to 0.95 (higher = smoother + laggier)
     int   spikeClamp = 0;      // 0 = off; per-axis delta clamped to +/- this
+    float gainX      = 1.0f;   // horizontal calibration gain
+    float gainY      = 1.0f;   // vertical calibration gain
 };
 
 struct InputFilterState {
@@ -33,7 +40,8 @@ inline long IF_Round(float v)
 // Returns true when the delta was modified.
 inline bool FilterDelta(const InputFilterCfg& cfg, InputFilterState& st,
                         long& dx, long& dy,
-                        bool* clamped = nullptr, bool* zeroed = nullptr)
+                        bool* clamped = nullptr, bool* zeroed = nullptr,
+                        unsigned long dtMs = 0)
 {
     if (clamped) *clamped = false;
     if (zeroed)  *zeroed  = false;
@@ -41,6 +49,14 @@ inline bool FilterDelta(const InputFilterCfg& cfg, InputFilterState& st,
 
     const long ox = dx;
     const long oy = dy;
+
+    // 0) per-axis calibration gains (guarded: invalid/non-finite -> neutral)
+    {
+        const float gx = (cfg.gainX > 0.0f && std::isfinite(cfg.gainX)) ? cfg.gainX : 1.0f;
+        const float gy = (cfg.gainY > 0.0f && std::isfinite(cfg.gainY)) ? cfg.gainY : 1.0f;
+        if (gx != 1.0f) dx = IF_Round((float)dx * gx);
+        if (gy != 1.0f) dy = IF_Round((float)dy * gy);
+    }
 
     // 1) spike clamp
     if (cfg.spikeClamp > 0) {
@@ -56,9 +72,12 @@ inline bool FilterDelta(const InputFilterCfg& cfg, InputFilterState& st,
         if (std::abs(dy) <= cfg.deadzone) { dy = 0; if (zeroed) *zeroed = true; }
     }
 
-    // 3) exponential smoothing (EMA); steady motion preserved, brief lag
+    // 3) exponential smoothing (EMA); steady motion preserved, brief lag.
+    //    dtMs>0 makes it time-weighted: a_eff = a^(dt/16.6667ms).
     if (cfg.smooth > 0.0f) {
-        const float a = cfg.smooth;
+        float a = cfg.smooth;
+        if (dtMs > 0 && a > 0.0f && a < 1.0f)
+            a = (float)std::pow((double)a, (double)dtMs / 16.6667);
         st.fx = a * st.fx + (1.0f - a) * (float)dx;
         st.fy = a * st.fy + (1.0f - a) * (float)dy;
 
@@ -139,7 +158,8 @@ inline int FilterPosition(const InputFilterCfg& cfg, PosFilterState& st,
 
     long dxf = dxr;
     long dyf = dyr;
-    FilterDelta(cfg, st.ema, dxf, dyf);
+    const unsigned long dtMs = nowMs - st.lastTickMs;
+    FilterDelta(cfg, st.ema, dxf, dyf, nullptr, nullptr, dtMs);
 
     outX = st.lastRepX + dxf;
     outY = st.lastRepY + dyf;

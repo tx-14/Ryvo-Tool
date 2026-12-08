@@ -140,8 +140,27 @@ int main()
             t += 5;
             FilterPosition(c, st, i * 4, 0, x, y, t, 10000, 0);
         }
-        printf("position steady +4 x100 smooth=0.5 -> reported x=%ld (expect ~397)\n", x);
-        CHECK(std::abs(x - 397) <= 3);
+        printf("position steady +4 x100 smooth=0.5 dt=5ms -> reported x=%ld (expect ~384 with dt-weighted EMA)\n", x);
+        CHECK(std::abs(x - 384) <= 3);
+    }
+
+    // 11) gains scale deltas per axis; dt-weighted EMA converges faster over long gaps
+    {
+        InputFilterCfg c; c.enabled = true; c.gainX = 2.0f; c.gainY = 0.5f; // smooth=0
+        InputFilterState s;
+        long dx = 10, dy = 20;
+        CHECK(FilterDelta(c, s, dx, dy));
+        CHECK(dx == 20 && dy == 10);
+    }
+    {
+        InputFilterCfg c; c.enabled = true; c.smooth = 0.5f;
+        InputFilterState s1, s2;
+        long a1 = 100, a2 = 100, zz = 0;
+        FilterDelta(c, s1, a1, zz);            // dt=0 legacy: out=50
+        FilterDelta(c, s2, a2, zz, nullptr, nullptr, 100); // dt=100ms: a_eff=0.5^6~0.016 -> out~98
+        printf("dt test: legacy=%ld dt100=%ld\n", a1, a2);
+        CHECK(a1 == 50);
+        CHECK(a2 >= 90);
     }
 
     if (g_fail == 0) printf("RESULT: PASS\n"); else printf("RESULT: FAIL (%d)\n", g_fail);

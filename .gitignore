@@ -27,3 +27,6 @@ build32/
 # local user profiles (not part of the repo)
 profiles/
 
+
+tx14_session_stats.json
+
