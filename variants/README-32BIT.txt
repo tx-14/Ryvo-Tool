@@ -4,7 +4,7 @@ Developer : tx14
 GitHub    : https://github.com/tx-14
 Discord   : https://discord.gg/gXu2uyXFx
 
-THIS PACKAGE: free_boostv1.0.0_x86.zip
+THIS PACKAGE: free_boost-v1.0.0-x86-32bit-OpenGL-Standard.zip
 Contains a genuine 32-bit (x86) dinput8.dll - same features as the x64 build.
 
 USE ONLY WITH:
@@ -14,7 +14,7 @@ USE ONLY WITH:
 WARNING - WRONG ARCHITECTURE BREAKS LAUNCH:
   * NEVER place the x64 dinput8.dll next to a 32-bit .exe.
   * NEVER place this x86 dinput8.dll next to a 64-bit .exe
-    (your main BlueStacks 5 Pie64 is 64-bit - use free_boostv1.0.0.zip there).
+    (your main BlueStacks 5 Pie64 is 64-bit - use free_boost-v1.0.0-x64-OpenGL-Standard-Bluestacks5.zip there).
   Wrong architecture => the app fails to start with error 0xc000007b.
   If that happens, close the app and remove/replace the DLL with the
   correct architecture build.

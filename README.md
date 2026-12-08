@@ -53,7 +53,7 @@ and features, different tuning in `tx14Graphico.ini`:
 
 | Download | For which device? | Tuning |
 |---|---|---|
-| `free_boostv1.0.0.zip` (**standard**) | Weak devices: integrated Intel HD/UHD, old entry GPUs (e.g. GT 730 / GeForce 210), ~8 GB RAM | `Bias=2.25`, `BiasLarge=2.75`, MSAA clamped off, aniso clamped to 1x, cheap mips — maximum FPS |
+| `free_boost-v1.0.0-x64-OpenGL-Standard-Bluestacks5.zip` (**standard**) | Weak devices: integrated Intel HD/UHD, old entry GPUs (e.g. GT 730 / GeForce 210), ~8 GB RAM | `Bias=2.25`, `BiasLarge=2.75`, MSAA clamped off, aniso clamped to 1x, cheap mips — maximum FPS |
 | `free_boostv1.0.0_strong.zip` (**strong**) | Powerful devices: modern dedicated GPU (GTX 1650 / RTX / RX 5500 or better), 16 GB+ RAM | `Bias=1.0`, `BiasLarge=1.5`, `MinTexSize=512`, aniso & trilinear kept, MSAA left to the game — near-original quality with the input/network trims |
 
 Both zips contain the same `dinput8.dll` binary; only the bundled
@@ -74,10 +74,10 @@ are stored as `profiles/tx14Graphico_standard.ini` and
 
 | Package | Architecture | Renderer | Config | Notes |
 |---|---|---|---|---|
-| `free_boostv1.0.0.zip` | **64-bit** | OpenGL (AGA/GL) | Standard (`Bias=2.25`) | Default for BlueStacks 5 Pie64 on 64-bit Windows |
-| `free_boostv1.0.0_x86.zip` | **32-bit (x86)** | OpenGL | Standard | For 32-bit apps/BlueStacks 32-bit only — **never** mix architectures (`0xc000007b`) |
-| `free_boostv1.0.0_dxvk.zip` | 64-bit | DirectX / Vulkan modes | Standard | Same DLL: input + network features work in every mode; **OpenGL graphics features are inactive** under DX/Vulkan (use OpenGL mode for full effect) |
-| `free_boostv1.0.0_strong_pc.zip` | 64-bit | OpenGL | **Strong preset** (`Bias=1.0`, MSAA/aniso kept) | Same DLL, quality-first INI for discrete GPUs (≥4 GB VRAM, 16 GB+ RAM) |
+| `free_boost-v1.0.0-x64-OpenGL-Standard-Bluestacks5.zip` | **64-bit** | OpenGL (AGA/GL) | Standard (`Bias=2.25`) | Default for BlueStacks 5 Pie64 on 64-bit Windows |
+| `free_boost-v1.0.0-x86-32bit-OpenGL-Standard.zip` | **32-bit (x86)** | OpenGL | Standard | For 32-bit apps/BlueStacks 32-bit only — **never** mix architectures (`0xc000007b`) |
+| `free_boost-v1.0.0-x64-DirectX-Vulkan-InputNetwork.zip` | 64-bit | DirectX / Vulkan modes | Standard | Same DLL: input + network features work in every mode; **OpenGL graphics features are inactive** under DX/Vulkan (use OpenGL mode for full effect) |
+| `free_boost-v1.0.0-x64-OpenGL-StrongPC-DiscreteGPU.zip` | 64-bit | OpenGL | **Strong preset** (`Bias=1.0`, MSAA/aniso kept) | Same DLL, quality-first INI for discrete GPUs (≥4 GB VRAM, 16 GB+ RAM) |
 
 All packages contain `dinput8.dll` + `tx14Graphico.ini`. The DLL file
 name itself never changes (the proxy must be named `dinput8.dll`).
