@@ -1,9 +1,9 @@
 # T1HAA Graphics Boost v1.0.0
 
 Graphics + input + network latency tuning for BlueStacks (Free Fire),
-packaged as a `dinput8.dll` proxy. Developed by **t1_haa**.
+packaged as a `dinput8.dll` proxy. Developed by **tx14**.
 
-- GitHub: https://github.com/t1haaa
+- GitHub: https://github.com/tx-14
 - Discord: https://discord.gg/gXu2uyXFx
 
 > A from-scratch rebuild of the emulator "graphics reduction" idea:
@@ -125,6 +125,6 @@ state, MSAA clamp 4→1, TCP_NODELAY after connect).
 
 ## Author
 
-**t1_haa** — GitHub: https://github.com/t1haaa · Discord: https://discord.gg/gXu2uyXFx
+**tx14** — GitHub: https://github.com/tx-14 · Discord: https://discord.gg/gXu2uyXFx
 
 License: MIT (see `LICENSE`).

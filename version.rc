@@ -14,15 +14,15 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "CompanyName", "t1_haa"
+            VALUE "CompanyName", "tx14"
             VALUE "FileDescription", "T1HAA Graphics Boost"
             VALUE "FileVersion", "1.0.0.0"
             VALUE "InternalName", "dinput8.dll"
-            VALUE "LegalCopyright", "Copyright (c) 2026 t1_haa"
+            VALUE "LegalCopyright", "Copyright (c) 2026 tx14"
             VALUE "OriginalFilename", "dinput8.dll"
             VALUE "ProductName", "T1HAA Graphics Boost"
             VALUE "ProductVersion", "1.0.0.0"
-            VALUE "Comments", "Developer: t1_haa | GitHub: https://github.com/t1haaa | Discord: https://discord.gg/gXu2uyXFx"
+            VALUE "Comments", "Developer: tx14 | GitHub: https://github.com/tx-14 | Discord: https://discord.gg/gXu2uyXFx"
         END
     END
     BLOCK "VarFileInfo"

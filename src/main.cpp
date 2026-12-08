@@ -1,8 +1,8 @@
 // T1HAA GRAPHICS BOOST v1.0.0 - OpenGL graphics-reduction proxy (dinput8.dll)
 // + mouse input stabilizer + MSAA clamp + network latency trim.
 //
-// Developer : t1_haa
-// GitHub    : https://github.com/t1haaa
+// Developer : tx14
+// GitHub    : https://github.com/tx-14
 // Discord   : https://discord.gg/gXu2uyXFx
 //
 // v1.0 = v4 graphics/input tuning + performance & ping features:
@@ -1371,7 +1371,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID)
         InitializeCriticalSection(&g_hookCs);
         g_hookCsInit = true;
 
-        Log("===== T1HAA GRAPHICS BOOST v1.0.0 (by t1_haa) =====");
+        Log("===== T1HAA GRAPHICS BOOST v1.0.0 (by tx14) =====");
         Log("loaded into pid=%lu", (unsigned long)GetCurrentProcessId());
 
         LoadConfig();
