@@ -1,4 +1,4 @@
-# Builds T1HAA GRAPHICS BOOST v1.0.0 (dinput8.dll) with the portable w64devkit toolchain.
+# Builds Ryvo Tool v1.0.9 (dinput8.dll) with the portable w64devkit toolchain.
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -32,6 +32,11 @@ $main_o = Join-Path $b "main.o"
 if ($LASTEXITCODE -ne 0) { throw "g++ failed: main.cpp" }
 $objs += $main_o
 
+$gui_o = Join-Path $b "gui.o"
+& $gpp -O2 -c -std=c++17 (Join-Path $root "src\gui.cpp") -o $gui_o
+if ($LASTEXITCODE -ne 0) { throw "g++ failed: gui.cpp" }
+$objs += $gui_o
+
 $ver_o = Join-Path $b "version.o"
 & $windres (Join-Path $root "version.rc") -O coff -o $ver_o
 if ($LASTEXITCODE -ne 0) { throw "windres failed: version.rc" }
@@ -39,7 +44,7 @@ $objs += $ver_o
 
 $out = Join-Path $root "dinput8.dll"
 & $gpp -shared -o $out @objs (Join-Path $root "exports.def") `
-    -lopengl32 -luser32 -lgdi32 -lws2_32 -lwinmm -static-libgcc -static-libstdc++ "-Wl,-s"
+    -lopengl32 -luser32 -lgdi32 -lws2_32 -lwinmm -lcomctl32 -lshell32 -lmsimg32 -static-libgcc -static-libstdc++ "-Wl,-s"
 if ($LASTEXITCODE -ne 0) { throw "link failed" }
 
 Get-Item $out | Select-Object FullName, Length

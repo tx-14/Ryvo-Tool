@@ -1,11 +1,11 @@
-T1HAA Graphics Boost v1.0.5 - STRONG PC PRESET
+Ryvo Tool v1.0.9 - STRONG PC PRESET
 ================================================
 Developer : tx14
 GitHub    : https://github.com/tx-14
 Discord   : https://discord.gg/gXu2uyXFx
 
-THIS PACKAGE: free_boost-v1.0.5-x64-OpenGL-StrongPC-DiscreteGPU.zip
-Contains the SAME x64 dinput8.dll as free_boost-v1.0.5-x64-OpenGL-Standard-Bluestacks5.zip - only the
+THIS PACKAGE: ryvo-tool-v1.0.9-x64-OpenGL-StrongPC-DiscreteGPU.zip
+Contains the SAME x64 dinput8.dll as ryvo-tool-v1.0.9-x64-OpenGL-Standard-Bluestacks5.zip - only the
 bundled tx14Graphico.ini differs (quality-first preset).
 
 TARGET HARDWARE:
@@ -23,7 +23,7 @@ Input stabilizer and network trim keep the standard defaults
 
 Result: near-original texture sharpness and full MSAA/aniso quality
 are kept; you keep only the input/network benefits. On weaker devices
-use the standard free_boost-v1.0.5-x64-OpenGL-Standard-Bluestacks5.zip instead.
+use the standard ryvo-tool-v1.0.9-x64-OpenGL-Standard-Bluestacks5.zip instead.
 
 Install: close the emulator, copy dinput8.dll + tx14Graphico.ini next
 to the 64-bit emulator .exe, then start it. Log: XAdyoGraphico.log.

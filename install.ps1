@@ -1,4 +1,4 @@
-# T1HAA Graphics Boost - smart installer (local use)
+# Ryvo Tool - smart installer (local use)
 # Usage (from the extracted release package folder):
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1 -EmulatorDir "C:\Program Files\BlueStacks_msi5"
@@ -16,6 +16,8 @@ function Get-PeMachine([string]$Path) {
     $bytes = [System.IO.File]::ReadAllBytes($Path)
     if ($bytes.Length -lt 0x40 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { throw "Not a PE file: $Path" }
     $lfanew = [BitConverter]::ToInt32($bytes, 0x3C)
+    if ($lfanew -lt 0 -or $lfanew + 6 -gt $bytes.Length) { throw "Invalid PE header offset in $Path" }
+    if ($bytes[$lfanew] -ne 0x50 -or $bytes[$lfanew + 1] -ne 0x45 -or $bytes[$lfanew + 2] -ne 0x00 -or $bytes[$lfanew + 3] -ne 0x00) { throw "Invalid PE signature in $Path" }
     $machine = [BitConverter]::ToUInt16($bytes, $lfanew + 4)
     return @{ Machine = $machine; Arch = $(if ($machine -eq 0x8664) { 'x64' } elseif ($machine -eq 0x14C) { 'x86' } else { "unknown(0x$($machine.ToString('X4')))" }) }
 }
@@ -35,12 +37,19 @@ if ($running) {
 }
 
 if ($Uninstall) {
-    $backups = Get-ChildItem -LiteralPath $EmulatorDir -Directory -Filter 't1haa_backup_*' -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+    $backups = Get-ChildItem -LiteralPath $EmulatorDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'ryvo_backup_*' -or $_.Name -like 't1haa_backup_*' } | Sort-Object Name -Descending
     if ($backups) {
         $latest = $backups[0].FullName
         foreach ($n in @('dinput8.dll', 'tx14Graphico.ini')) {
             $src = Join-Path $latest $n
-            if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $EmulatorDir $n) -Force; "restored $n" }
+            if (Test-Path -LiteralPath $src) {
+                if ($n -eq 'dinput8.dll') {
+                    $bInfo = Get-PeMachine $src
+                    $eInfo = Get-PeMachine $exe
+                    if ($bInfo.Machine -ne $eInfo.Machine) { throw "Backup DLL architecture $($bInfo.Arch) does not match HD-Player.exe $($eInfo.Arch); refusing to restore from $latest" }
+                }
+                Copy-Item -LiteralPath $src -Destination (Join-Path $EmulatorDir $n) -Force; "restored $n"
+            }
             elseif (Test-Path -LiteralPath (Join-Path $EmulatorDir $n)) { Remove-Item -LiteralPath (Join-Path $EmulatorDir $n) -Force; "removed $n (no backup copy)" }
         }
         'Uninstall complete: backup restored from ' + $latest
@@ -63,11 +72,11 @@ $exeInfo = Get-PeMachine $exe
 $dllInfo = Get-PeMachine $dllSrc
 "HD-Player.exe arch=$($exeInfo.Arch)  package DLL arch=$($dllInfo.Arch)"
 if ($exeInfo.Machine -ne $dllInfo.Machine) {
-    throw "Architecture mismatch: exe is $($exeInfo.Arch) but DLL is $($dllInfo.Arch). Download the matching release zip (x64 -> free_boost-v1.0.0-x64-OpenGL-Standard-Bluestacks5.zip, x86 -> free_boost-v1.0.0-x86-32bit-OpenGL-Standard.zip). Wrong architecture breaks launch with 0xc000007b."
+    throw "Architecture mismatch: exe is $($exeInfo.Arch) but DLL is $($dllInfo.Arch). Download the matching release zip (x64 -> ryvo-tool-v1.0.9-x64-OpenGL-Standard-Bluestacks5.zip, x86 -> ryvo-tool-v1.0.9-x86-32bit-OpenGL-Standard.zip). Wrong architecture breaks launch with 0xc000007b."
 }
 
 $stamp = Get-Date -Format 'yyyyMMddHHmmss'
-$bk = Join-Path $EmulatorDir "t1haa_backup_$stamp"
+$bk = Join-Path $EmulatorDir "ryvo_backup_$stamp"
 New-Item -ItemType Directory -Force -Path $bk | Out-Null
 foreach ($n in @('dinput8.dll', 'tx14Graphico.ini', 'XAdyoGraphico.ini')) {
     $p = Join-Path $EmulatorDir $n
@@ -78,7 +87,12 @@ foreach ($n in @('dinput8.dll', 'tx14Graphico.ini', 'XAdyoGraphico.ini')) {
 $dllDst = Join-Path $EmulatorDir 'dinput8.dll'
 $iniDst = Join-Path $EmulatorDir 'tx14Graphico.ini'
 Copy-Item -LiteralPath $dllSrc -Destination $dllDst -Force
-Copy-Item -LiteralPath $iniSrc -Destination $iniDst -Force
+if (-not (Test-Path -LiteralPath $iniDst)) {
+    Copy-Item -LiteralPath $iniSrc -Destination $iniDst -Force
+    'installed tx14Graphico.ini (first install)'
+} else {
+    'preserved existing tx14Graphico.ini; package INI was not overwritten'
+}
 if (Test-Path -LiteralPath (Join-Path $EmulatorDir 'XAdyoGraphico.ini')) {
     Remove-Item -LiteralPath (Join-Path $EmulatorDir 'XAdyoGraphico.ini') -Force
     'removed legacy XAdyoGraphico.ini (superseded by tx14Graphico.ini)'
@@ -86,7 +100,14 @@ if (Test-Path -LiteralPath (Join-Path $EmulatorDir 'XAdyoGraphico.ini')) {
 
 $h1 = (Get-FileHash -LiteralPath $dllSrc -Algorithm SHA256).Hash
 $h2 = (Get-FileHash -LiteralPath $dllDst -Algorithm SHA256).Hash
-if ($h1 -ne $h2) { throw "Hash mismatch after copy (source $h1 vs installed $h2) - restoring backup"; }
+if ($h1 -ne $h2) {
+    foreach ($n in @('dinput8.dll', 'tx14Graphico.ini', 'XAdyoGraphico.ini')) {
+        $b = Join-Path $bk $n; $d = Join-Path $EmulatorDir $n
+        if (Test-Path -LiteralPath $b) { Copy-Item -LiteralPath $b -Destination $d -Force }
+        elseif ($n -ne 'XAdyoGraphico.ini' -and (Test-Path -LiteralPath $d)) { Remove-Item -LiteralPath $d -Force }
+    }
+    throw "Hash mismatch after copy (source $h1 vs installed $h2) - backup restored from $bk";
+}
 
 $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($dllDst)
 "installed OK: version=$($vi.FileVersion) product=$($vi.ProductName) company=$($vi.CompanyName) sha256=$h2"

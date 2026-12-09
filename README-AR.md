@@ -1,4 +1,4 @@
-# T1HAA Graphics Boost — الإصدار 1.0.0
+# Ryvo Tool — الإصدار 1.0.9
 
 تعديل رسوم وإدخال وشبكة لمحاكي BlueStacks (فري فاير)، على شكل ملف `dinput8.dll`.
 المطوّر: **tx14**
@@ -26,10 +26,10 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
 
 | الحزمة | المعمارية | الرسم | ملاحظة |
 |---|---|---|---|
-| `free_boost-v1.0.0-x64-OpenGL-Standard-Bluestacks5.zip` | ‏64-بت | OpenGL | الافتراضية لـBlueStacks 5 ‏(Pie64) |
-| `free_boost-v1.0.0-x86-32bit-OpenGL-Standard.zip` | ‏32-بت | OpenGL | لتطبيقات وBlueStacks ‏32-بت فقط — الخلط بين المعماريات يكسر الإقلاع (`0xc000007b`) |
-| `free_boost-v1.0.0-x64-DirectX-Vulkan-InputNetwork.zip` | ‏64-بت | DirectX/Vulkan | نفس الـDLL: ميزتا الإدخال والشبكة تعملان، وميزات الجرافيك OpenGL فقط |
-| `free_boost-v1.0.0-x64-OpenGL-StrongPC-DiscreteGPU.zip` | ‏64-بت | OpenGL | إعداد جودة-أولًا للأجهزة القوية (نفس DLL) |
+| `ryvo-tool-v1.0.9-x64-OpenGL-Standard-Bluestacks5.zip` | ‏64-بت | OpenGL | الافتراضية لـBlueStacks 5 ‏(Pie64) |
+| `ryvo-tool-v1.0.9-x86-32bit-OpenGL-Standard.zip` | ‏32-بت | OpenGL | لتطبيقات وBlueStacks ‏32-بت فقط — الخلط بين المعماريات يكسر الإقلاع (`0xc000007b`) |
+| `ryvo-tool-v1.0.9-x64-DirectX-Vulkan-InputNetwork.zip` | ‏64-بت | DirectX/Vulkan | نفس الـDLL: ميزتا الإدخال والشبكة تعملان، وميزات الجرافيك OpenGL فقط |
+| `ryvo-tool-v1.0.9-x64-OpenGL-StrongPC-DiscreteGPU.zip` | ‏64-بت | OpenGL | إعداد جودة-أولًا للأجهزة القوية (نفس DLL) |
 
 ## ماذا يفعل؟
 

@@ -196,7 +196,7 @@ int main()
         Sleep(15);
     }
 
-    printf("VERIFY: ui_bias=%.2f world_bias=%.2f huge_bias=%.2f (expect 0.00 / 2.85 / 3.25)\n", bSmall, bLarge, bHuge);
+    printf("VERIFY: ui_bias=%.2f world_bias=%.2f huge_bias=%.2f (expect 0.00 / 2.60 / 3.00)\n", bSmall, bLarge, bHuge);
     printf("VERIFY: aniso=%.1f (expect 1.0)\n", aniso);
     printf("VERIFY: min_filter=0x%04X (expect 0x%04X)\n", (unsigned)minFilter, (unsigned)GL_LINEAR_MIPMAP_NEAREST);
     printf("VERIFY: dither_enabled=%d (expect 0) fog_enabled=%d (expect 1)\n",
@@ -205,8 +205,8 @@ int main()
     else printf("VERIFY: msaa_samples=%d (expect 1 after clamp from 4)\n", msaaSamples);
     printf("VERIFY: tcp_nodelay=%d (expect 1 when [network] Enabled=1 in INI, 0 when disabled)\n", noDelayVal);
 
-    bool ok = (bSmall == 0.0f) && (bLarge > 2.8f) && (bLarge < 2.9f) &&
-              (bHuge > 3.2f) && (bHuge < 3.3f) &&
+    bool ok = (bSmall == 0.0f) && (bLarge > 2.5f) && (bLarge < 2.7f) &&
+              (bHuge > 2.9f) && (bHuge < 3.1f) &&
               (aniso == 1.0f) && (minFilter == GL_LINEAR_MIPMAP_NEAREST) &&
               (ditherOn == GL_FALSE) && (fogOn == GL_TRUE) &&
               (noDelayVal == 0 || noDelayVal == 1) &&

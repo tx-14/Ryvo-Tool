@@ -1,11 +1,11 @@
-T1HAA Graphics Boost v1.0.5 - DIRECTX / VULKAN MODES PACKAGE
+Ryvo Tool v1.0.9 - DIRECTX / VULKAN MODES PACKAGE
 ==============================================================
 Developer : tx14
 GitHub    : https://github.com/tx-14
 Discord   : https://discord.gg/gXu2uyXFx
 
-THIS PACKAGE: free_boost-v1.0.5-x64-DirectX-Vulkan-InputNetwork.zip
-Contains the SAME x64 dinput8.dll as free_boost-v1.0.5-x64-OpenGL-Standard-Bluestacks5.zip.
+THIS PACKAGE: ryvo-tool-v1.0.9-x64-DirectX-Vulkan-InputNetwork.zip
+Contains the SAME x64 dinput8.dll as ryvo-tool-v1.0.9-x64-OpenGL-Standard-Bluestacks5.zip.
 
 IMPORTANT CLARIFICATION - READ BEFORE USE:
 This mod's graphics features hook the OpenGL API. In an emulator's

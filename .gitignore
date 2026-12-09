@@ -19,7 +19,9 @@ backup*/
 
 # release packages (uploaded as GitHub Release assets)
 T1HAA-Graphics-Boost-*.zip
+Ryvo-Tool-*.zip
 free_boost*.zip
+ryvo-tool-*.zip
 
 build32/
 
