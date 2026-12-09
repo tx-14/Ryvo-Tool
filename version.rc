@@ -35,3 +35,6 @@ END
 201 RCDATA "C:/Users/Administrator/Desktop/dlls/T1HAA-Graphics-Boost/assets/sfproar-semibold.ttf"
 202 RCDATA "C:/Users/Administrator/Desktop/dlls/T1HAA-Graphics-Boost/assets/sfproar-regular.ttf"
 203 RCDATA "C:/Users/Administrator/Desktop/dlls/T1HAA-Graphics-Boost/assets/sfpro-display-medium.ttf"
+
+// Embedded Ryvo Tool emblem (BMP, cropped from logo-source.png) for the GUI header.
+300 BITMAP "C:/Users/Administrator/Desktop/dlls/T1HAA-Graphics-Boost/assets/logo-ryvo.bmp"

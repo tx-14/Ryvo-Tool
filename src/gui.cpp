@@ -64,6 +64,7 @@ DWORD s_lastToggleTick = 0;
 int g_tab = 0;
 HFONT g_fontBody = nullptr;
 HFONT g_fontHead = nullptr;
+HBITMAP g_logoBmp = nullptr; // embedded Ryvo emblem (resource 300)
 HFONT g_fontSmall = nullptr;
 HFONT g_fontLink = nullptr;
 HBRUSH g_brushBg = nullptr;
@@ -116,7 +117,7 @@ enum {
     IDC_HK_TIP = 3005, IDC_HK_NOTE = 3006,
     IDC_HDR_TITLE = 5000, IDC_HDR_SUB = 5001, IDC_HDR_VER = 5002, IDC_FOOTER = 5003,
     IDC_LINK_DISCORD = 5004, IDC_LINK_GITHUB = 5005,
-    IDC_FOOTER_DOT = 5007, IDC_FOOTER_STATE = 5008,
+    IDC_FOOTER_DOT = 5007, IDC_FOOTER_STATE = 5008, IDC_HDR_LOGO = 5010,
     IDC_ABOUT1 = 4001, IDC_ABOUT2 = 4002, IDC_ABOUT3 = 4003, IDC_ABOUT4 = 4004, IDC_ABOUT5 = 4005,
     IDC_TIMER = 1, IDC_HK_WATCH = 2
 };
@@ -1029,7 +1030,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                    SS_LEFT, IDC_ABOUT5, 14, 176, 368, 30, g_fontSmall);
 
         // Header band + footer (always visible, tab=-1)
-        AddControl(hwnd, -1, L"STATIC", L"RYVO TOOL", SS_LEFT, IDC_HDR_TITLE, 12, 6, 200, 20, g_fontHead);
+        {
+            HWND logo = AddControl(hwnd, -1, L"STATIC", L"", SS_BITMAP, IDC_HDR_LOGO, 8, 3, 36, 36, nullptr); // BMP is pre-sized 36x36
+            g_logoBmp = (HBITMAP)LoadImageW(g_dllMod, MAKEINTRESOURCEW(300), IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION);
+            if (logo && g_logoBmp)
+                SendMessageW(logo, STM_SETIMAGE, IMAGE_BITMAP, (LPARAM)g_logoBmp);
+            if (logo) ShowWindow(logo, SW_SHOWNA);
+        }
+        AddControl(hwnd, -1, L"STATIC", L"RYVO TOOL", SS_LEFT, IDC_HDR_TITLE, 46, 6, 170, 20, g_fontHead);
         AddControl(hwnd, -1, L"STATIC", L"v1.0.9", SS_RIGHT, IDC_HDR_VER, 302, 6, 80, 18, g_fontBody);
         AddControl(hwnd, -1, L"BUTTON", L"GitHub", BS_OWNERDRAW, IDC_LINK_GITHUB, 14, 288, 66, 20, g_fontBtn);
         AddControl(hwnd, -1, L"BUTTON", L"Discord", BS_OWNERDRAW, IDC_LINK_DISCORD, 86, 288, 66, 20, g_fontBtn);
@@ -1495,6 +1503,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (g_fontSmall) { DeleteObject(g_fontSmall); g_fontSmall = nullptr; }
         if (g_fontLink) { DeleteObject(g_fontLink); g_fontLink = nullptr; }
         if (g_fontBtn) { DeleteObject(g_fontBtn); g_fontBtn = nullptr; }
+        if (g_logoBmp) { DeleteObject(g_logoBmp); g_logoBmp = nullptr; }
         KillTimer(hwnd, IDC_TIMER);
         KillTimer(hwnd, IDC_HK_WATCH);
         if (g_kbdHook) { UnhookWindowsHookEx(g_kbdHook); g_kbdHook = nullptr; }

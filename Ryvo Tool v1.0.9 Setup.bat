@@ -96,7 +96,19 @@ try {
 $tmpDl = $null
 $sourceDll = $null; $sourceIni = $null; $expectedVer = $null
 $doInstall = $true
-if ($installedVer -and $latestVer -and $installedVer -ge $latestVer) {
+# Same version number, newer build (e.g. logo refresh): detect by hash so
+# this Setup propagates the newest build even when the version is unchanged.
+$forceUpdate = $false
+$bundleDll = Join-Path $BundleDir 'dinput8.dll'
+if ($installedVer -and (Test-Path -LiteralPath $installedDll) -and (Test-Path -LiteralPath $bundleDll)) {
+    $ih = (Get-FileHash -LiteralPath $installedDll -Algorithm SHA256).Hash
+    $bh = (Get-FileHash -LiteralPath $bundleDll -Algorithm SHA256).Hash
+    if ($ih -ne $bh) {
+        $forceUpdate = $true
+        Write-Host '  A newer build of this version is available (file differs from installed).' -ForegroundColor Yellow
+    }
+}
+if ($installedVer -and $latestVer -and $installedVer -ge $latestVer -and -not $forceUpdate) {
     Write-Host '  Ryvo Tool is already up to date.' -ForegroundColor Green
     $ans = Read-Host 'Reinstall anyway? (y/N)'
     if ($ans -notmatch '^[Yy]') { Pause-Exit 0 }
@@ -105,7 +117,7 @@ if ($installedVer -and $latestVer -and $installedVer -ge $latestVer) {
     if ($ans -notmatch '^[Yy]') { Pause-Exit 0 }
 }
 
-if ($latestVer -and $asset -and (-not $installedVer -or $installedVer -lt $latestVer)) {
+if ($latestVer -and $asset -and (-not $installedVer -or $installedVer -lt $latestVer -or $forceUpdate)) {
     Step 4 5 "Downloading $tag ($arch)..."
     try {
         $tmpDl = Join-Path $env:TEMP ("RyvoToolSetup-" + [guid]::NewGuid().ToString('N'))
