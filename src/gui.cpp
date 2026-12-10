@@ -422,6 +422,22 @@ void FinishMeasurement()
             swprintf_s(line, buf[0] ? L"\nVGain %.2f -> %.2f" : L"VGain %.2f -> %.2f", curV, s.suggestedVGain);
             wcscat_s(buf, line);
         }
+        // Emulator X/Y suggestion (text only, never written): the same
+        // per-axis median ratios, applied to the values read from the
+        // emulator cfg. X shown only with H evidence, Y only with V.
+        {
+            EmuSens emu = ReadEmulatorSens();
+            if (s.enoughH) {
+                if (emu.found) swprintf_s(line, L"\nEmulator X: %.2f -> %.2f", emu.sens, emu.sens * s.emuSensMultiplier);
+                else swprintf_s(line, L"\nEmulator X: x%.2f", s.emuSensMultiplier);
+                wcscat_s(buf, line);
+            }
+            if (s.enoughV) {
+                if (emu.found) swprintf_s(line, L"\nEmulator Y: %.2f -> %.2f", emu.ratioY, emu.ratioY * s.emuRatioMultiplier);
+                else swprintf_s(line, L"\nEmulator Y: x%.2f", s.emuRatioMultiplier);
+                wcscat_s(buf, line);
+            }
+        }
         if (s.hasSmooth) { swprintf_s(line, L"\nSmooth %.2f -> %.2f", cSmooth, s.suggestedSmooth); wcscat_s(buf, line); }
         if (s.hasDeadzone) { swprintf_s(line, L"\nDeadzone %d -> %d", cDz, s.suggestedDeadzone); wcscat_s(buf, line); }
         if (s.hasSpikeClamp) { swprintf_s(line, L"\nSpikeClamp %d -> %d", cSpike, s.suggestedSpikeClamp); wcscat_s(buf, line); }
@@ -971,11 +987,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                    SS_LEFT, IDC_MEAS_CUR, 14, 112, 368, 14, g_fontBody);
         AddControl(hwnd, 0, L"BUTTON", L"Measure my flick (15s)", BS_OWNERDRAW, IDC_MEAS_START, 14, 130, 368, 26, g_fontBtn);
         AddControl(hwnd, 0, L"STATIC", L"No measurement yet.",
-                   SS_LEFT | SS_NOPREFIX, IDC_MEAS_RESULT, 14, 160, 368, 80, g_fontSmall);
-        AddControl(hwnd, 0, L"BUTTON", L"Measure again", BS_OWNERDRAW, IDC_MEAS_RETRY, 272, 162, 104, 22, g_fontSmall);
-        AddControl(hwnd, 0, L"BUTTON", L"Apply", BS_OWNERDRAW, IDC_MEAS_APPLY, 14, 244, 116, 24, g_fontBtn);
-        AddControl(hwnd, 0, L"BUTTON", L"Ignore", BS_OWNERDRAW, IDC_MEAS_IGNORE, 138, 244, 116, 24, g_fontBtn);
-        AddControl(hwnd, 0, L"BUTTON", L"Restore", BS_OWNERDRAW, IDC_MEAS_RESTORE, 262, 244, 116, 24, g_fontBtn);
+                   SS_LEFT | SS_NOPREFIX, IDC_MEAS_RESULT, 14, 158, 368, 92, g_fontSmall);
+        AddControl(hwnd, 0, L"BUTTON", L"Measure again", BS_OWNERDRAW, IDC_MEAS_RETRY, 272, 160, 104, 22, g_fontSmall);
+        AddControl(hwnd, 0, L"BUTTON", L"Apply", BS_OWNERDRAW, IDC_MEAS_APPLY, 14, 254, 116, 24, g_fontBtn);
+        AddControl(hwnd, 0, L"BUTTON", L"Ignore", BS_OWNERDRAW, IDC_MEAS_IGNORE, 138, 254, 116, 24, g_fontBtn);
+        AddControl(hwnd, 0, L"BUTTON", L"Restore", BS_OWNERDRAW, IDC_MEAS_RESTORE, 262, 254, 116, 24, g_fontBtn);
         // Graphics tab
         AddControl(hwnd, 1, L"STATIC", L"Graphics reduction", SS_LEFT, IDC_GFX_LABEL, 14, 78, 368, 16, g_fontHead);
         {
