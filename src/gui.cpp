@@ -106,7 +106,7 @@ const UINT WM_CAPTURE_DONE = WM_USER + 2;
 enum {
     IDC_TAB0 = 1001, IDC_TAB1 = 1002, IDC_TAB2 = 1003, IDC_TAB3 = 1004, IDC_TAB4 = 1005,
     IDC_SET_AA_LABEL = 6001, IDC_SET_MSAA0 = 6002, IDC_SET_MSAA2 = 6003, IDC_SET_MSAA4 = 6004, IDC_SET_AA_HINT = 6005,
-    IDC_SET_PING = 6006, IDC_SET_PING_HINT = 6007,
+    IDC_SET_PING = 6006, IDC_SET_PING_HINT = 6007, IDC_SET_FPS = 6008,
     IDC_MEAS_INSTR = 2001, IDC_MEAS_CUR = 2002, IDC_MEAS_START = 2003,
     IDC_MEAS_RESULT = 2004, IDC_MEAS_APPLY = 2005, IDC_MEAS_IGNORE = 2006,
     IDC_MEAS_RESTORE = 2007, IDC_MEAS_RETRY = 2008,
@@ -701,7 +701,7 @@ LRESULT CALLBACK MouseProc(int code, WPARAM wParam, LPARAM lParam)
         HWND child = ChildWindowFromPoint(g_hwnd, pt);
         int hid = child ? GetDlgCtrlID(child) : -1;
         bool isBtn = (hid >= IDC_TAB0 && hid <= IDC_TAB4) || hid == IDC_MEAS_START || hid == IDC_MEAS_RETRY || hid == IDC_MEAS_APPLY ||
-                     (hid >= IDC_SET_MSAA0 && hid <= IDC_SET_MSAA4) || hid == IDC_SET_PING ||
+                     (hid >= IDC_SET_MSAA0 && hid <= IDC_SET_MSAA4) || hid == IDC_SET_PING || hid == IDC_SET_FPS ||
                      hid == IDC_MEAS_IGNORE || hid == IDC_MEAS_RESTORE ||
                      (hid >= IDC_GFX_PRESET0 && hid <= IDC_GFX_PRESET3) || hid == IDC_HK_CHANGE || hid == IDC_HK_SOUND;
         if (!isBtn) hid = -1;
@@ -1037,6 +1037,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         AddControl(hwnd, 3, L"STATIC", L"TCP_NODELAY + 1ms timer. DNS is checked once; applied next launch.",
                    SS_LEFT, IDC_SET_PING_HINT, 14, 216, 368, 28, g_fontSmall);
         SetWindowTextW(GetDlgItem(hwnd, IDC_SET_PING), TxUiPingOptimizationOn() ? L"Ping optimization: On" : L"Ping optimization: Off");
+        AddControl(hwnd, 3, L"BUTTON", L"FPS Boost: Off", BS_OWNERDRAW, IDC_SET_FPS, 14, 248, 368, 24, g_fontBtn);
+        SetWindowTextW(GetDlgItem(hwnd, IDC_SET_FPS), TxUiFpsBoostOn() ? L"FPS Boost: On" : L"FPS Boost: Off");
         // About tab
         AddControl(hwnd, 4, L"STATIC", L"RYVO TOOL v1.0.9", SS_LEFT, IDC_ABOUT1, 14, 78, 368, 18, g_fontHead);
         AddControl(hwnd, 4, L"STATIC", L"Developer: tx14", SS_LEFT, IDC_ABOUT2, 14, 100, 368, 16, g_fontBody);
@@ -1197,6 +1199,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             HWND b = GetDlgItem(hwnd, IDC_SET_PING);
             if (b) {
                 SetWindowTextW(b, on ? L"Ping optimization: On" : L"Ping optimization: Off");
+                InvalidateRect(b, nullptr, TRUE);
+            }
+            return 0;
+        }
+        if (id == IDC_SET_FPS) {
+            bool on = !TxUiFpsBoostOn();
+            TxUiSetFpsBoost(on);
+            HWND b = GetDlgItem(hwnd, IDC_SET_FPS);
+            if (b) {
+                SetWindowTextW(b, on ? L"FPS Boost: On" : L"FPS Boost: Off");
                 InvalidateRect(b, nullptr, TRUE);
             }
             return 0;
@@ -1386,8 +1398,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         BYTE ta;
         if (id == IDC_MEAS_APPLY || id == IDC_MEAS_START) { tint = RGB(255, 255, 255); ta = disabled ? 36 : (BYTE)(hot ? 75 : 58); }
         else if (id == IDC_MEAS_RESTORE) { tint = RGB(170, 170, 170); ta = (BYTE)(hot ? 55 : 42); }
-        else if (id == IDC_HK_SOUND || id == IDC_SET_PING) {
-            bool on = (id == IDC_SET_PING) ? TxUiPingOptimizationOn() : TxUiSoundOn();
+        else if (id == IDC_HK_SOUND || id == IDC_SET_PING || id == IDC_SET_FPS) {
+            bool on = (id == IDC_SET_PING) ? TxUiPingOptimizationOn()
+                    : (id == IDC_SET_FPS) ? TxUiFpsBoostOn() : TxUiSoundOn();
             tint = RGB(210, 210, 210);
             ta = (BYTE)(hot ? 65 : (on ? 55 : 36));
         }

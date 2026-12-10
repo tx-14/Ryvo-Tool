@@ -221,6 +221,7 @@ struct Config {
     bool  adaptive        = false; // adaptive bias governor (Worker-driven)
     float adaptiveMinFps  = 50.0f; // below this fps, raise bias offset
     float adaptiveMaxBias = 3.25f; // ceiling for world-tier effective bias
+    bool  fpsBoost          = false; // Settings "FPS Boost": vsync off + skip mip generation
 
     // ---- network latency trim (host process sockets) ----
     bool  netEnabled      = false;
@@ -359,6 +360,7 @@ static void LoadConfig()
     next.adaptive         = IniInt  ("graphics", "Adaptive",          0, path) != 0;
     next.adaptiveMinFps   = IniFloat("graphics", "AdaptiveMinFps",    next.adaptiveMinFps, path);
     next.adaptiveMaxBias  = IniFloat("graphics", "AdaptiveMaxBias",   next.adaptiveMaxBias, path);
+    next.fpsBoost         = IniInt  ("graphics", "FpsBoost",          0, path) != 0;
 
     // ---- network latency trim ----
     next.netEnabled       = IniInt  ("network", "Enabled",       0, path) != 0;
@@ -532,6 +534,13 @@ void TxUiSetPingOptimization(bool on)
     bool dnsSaved = false;
     CfgLock(); dnsSaved = !g_cfg.bestDns.empty(); CfgUnlock();
     Log("ping optimization toggled: enabled=%d dnsSaved=%d", (int)on, (int)dnsSaved);
+}
+bool TxUiFpsBoostOn() { CfgLock(); bool v = g_cfg.fpsBoost; CfgUnlock(); return v; }
+void TxUiSetFpsBoost(bool on)
+{
+    CfgLock(); g_cfg.fpsBoost = on; CfgUnlock();
+    IniWriteIntW(L"graphics", L"FpsBoost", on ? 1 : 0);
+    Log("fps boost toggled: enabled=%d (vsyncOff+mipmapSkip)", (int)on);
 }
 void TxUiSetMsaaSamples(int cap)
 {
@@ -826,6 +835,8 @@ typedef void  (APIENTRY *PFN_glSamplerParameteri)(GLuint, GLenum, GLint);
 typedef void  (APIENTRY *PFN_glRenderbufferStorageMultisample)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
 typedef void  (APIENTRY *PFN_glTexImage2DMultisample)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLboolean);
 typedef void  (APIENTRY *PFN_glTexImage2DMultisampleArray)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLsizei, GLboolean);
+typedef void  (APIENTRY *PFN_glGenerateMipmap)(GLenum);
+typedef BOOL  (WINAPI *PFN_wglSwapIntervalEXT)(int);
 
 static PFN_wglGetProcAddress      o_wglGetProcAddress = nullptr;
 static PFN_wglSwapBuffers         o_wglSwapBuffers    = nullptr;
@@ -843,6 +854,10 @@ static PFN_glRenderbufferStorageMultisample o_glRenderbufferStorageMultisample =
 static PFN_glRenderbufferStorageMultisample o_glRenderbufferStorageMultisampleEXT = nullptr;
 static PFN_glTexImage2DMultisample        o_glTexImage2DMultisample = nullptr;
 static PFN_glTexImage2DMultisampleArray   o_glTexImage2DMultisampleArray = nullptr;
+static PFN_glGenerateMipmap               o_glGenerateMipmap = nullptr;
+static PFN_wglSwapIntervalEXT             o_wglSwapIntervalEXT = nullptr;
+static volatile LONG g_mipSkipped = 0;
+static volatile LONG g_vsyncForcedLogged = 0;
 
 static volatile LONG g_swaps        = 0;
 static volatile LONG g_world        = 0;
@@ -969,7 +984,12 @@ static void APIENTRY Detour_glTexParameterf(GLenum target, GLenum pname, GLfloat
 static void APIENTRY Detour_glTexParameteri(GLenum target, GLenum pname, GLint param)
 {
     if (pname == GL_TEXTURE_MIN_FILTER) {
-        if (g_cfg.nearest) {
+        if (g_cfg.fpsBoost) {
+            // Mip generation is skipped under FPS Boost: force a non-mip
+            // filter so textures stay complete (never incomplete/black).
+            param = g_cfg.nearest ? GL_NEAREST : GL_LINEAR;
+            InterlockedIncrement(&g_mip);
+        } else if (g_cfg.nearest) {
             param = GL_NEAREST;
         } else if (g_cfg.cheapMips && param == GL_LINEAR_MIPMAP_LINEAR) {
             param = GL_LINEAR_MIPMAP_NEAREST;
@@ -1017,11 +1037,32 @@ static void APIENTRY Detour_glSamplerParameterf(GLuint sampler, GLenum pname, GL
 
 static void APIENTRY Detour_glSamplerParameteri(GLuint sampler, GLenum pname, GLint param)
 {
-    if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT && g_cfg.disableAniso) {
+    if (pname == GL_TEXTURE_MIN_FILTER && g_cfg.fpsBoost) {
+        param = g_cfg.nearest ? GL_NEAREST : GL_LINEAR;
+        InterlockedIncrement(&g_mip);
+    } else if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT && g_cfg.disableAniso) {
         param = 1;
         InterlockedIncrement(&g_aniso);
     }
     o_glSamplerParameteri(sampler, pname, param);
+}
+
+// ---- FPS Boost detours (Settings toggle; passthrough while Off) ----------
+static void APIENTRY Detour_glGenerateMipmap(GLenum target)
+{
+    if (g_cfg.fpsBoost) { InterlockedIncrement(&g_mipSkipped); return; }
+    o_glGenerateMipmap(target);
+}
+
+static BOOL WINAPI Detour_wglSwapIntervalEXT(int interval)
+{
+    if (!o_wglSwapIntervalEXT) return FALSE;
+    if (g_cfg.fpsBoost) {
+        if (InterlockedExchange(&g_vsyncForcedLogged, 1) == 0)
+            Log("fps boost: vsync off (swap interval forced to 0)");
+        return o_wglSwapIntervalEXT(0);
+    }
+    return o_wglSwapIntervalEXT(interval);
 }
 
 // ---- MSAA clamp: allocations above the configured cap are clamped ----
@@ -1132,6 +1173,10 @@ static void* InstallByName(const char* name, void* target)
         return InstallNamed(name, target, (void*)&Detour_glTexImage2DMultisample, (void**)&o_glTexImage2DMultisample);
     if (strcmp(name, "glTexImage2DMultisampleArray") == 0)
         return InstallNamed(name, target, (void*)&Detour_glTexImage2DMultisampleArray, (void**)&o_glTexImage2DMultisampleArray);
+    if (strcmp(name, "glGenerateMipmap") == 0)
+        return InstallNamed(name, target, (void*)&Detour_glGenerateMipmap, (void**)&o_glGenerateMipmap);
+    if (strcmp(name, "wglSwapIntervalEXT") == 0)
+        return InstallNamed(name, target, (void*)&Detour_wglSwapIntervalEXT, (void**)&o_wglSwapIntervalEXT);
     return nullptr;
 }
 
@@ -2349,6 +2394,8 @@ static void InstallGLHooks(HMODULE gl)
     InstallByName("glTexImage2D",           (void*)GetProcAddress(gl, "glTexImage2D"));
     InstallByName("glRenderbufferStorageMultisample", (void*)GetProcAddress(gl, "glRenderbufferStorageMultisample"));
     InstallByName("glTexImage2DMultisample",          (void*)GetProcAddress(gl, "glTexImage2DMultisample"));
+    InstallByName("glGenerateMipmap",                 (void*)GetProcAddress(gl, "glGenerateMipmap"));
+    InstallByName("wglSwapIntervalEXT",               (void*)GetProcAddress(gl, "wglSwapIntervalEXT"));
 
     if (gpa) InstallNamed("wglGetProcAddress", gpa, (void*)&Detour_wglGetProcAddress, (void**)&o_wglGetProcAddress);
     if (swap) InstallNamed("wglSwapBuffers", swap, (void*)&Detour_wglSwapBuffers, (void**)&o_wglSwapBuffers);
@@ -2606,11 +2653,12 @@ static DWORD WINAPI Worker(LPVOID)
         LONG lrg = InterlockedExchange(&g_largeTex, 0);
         LONG msc = InterlockedExchange(&g_msaaClamped, 0);
         LONG mss = InterlockedExchange(&g_msaaSeen, 0);
+        LONG msk = InterlockedExchange(&g_mipSkipped, 0);
 
-        Log("stats: fps=%.1f swaps=%ld worldTex=%ld uiTex=%ld largeTex=%ld msaaSeen=%ld msaaClamped=%ld aniso=%ld cheapMips=%ld samplerBinds=%ld blockedEnables=%ld gapP95Ms=%ld adaptOff=%.3f",
+        Log("stats: fps=%.1f swaps=%ld worldTex=%ld uiTex=%ld largeTex=%ld msaaSeen=%ld msaaClamped=%ld aniso=%ld cheapMips=%ld samplerBinds=%ld blockedEnables=%ld gapP95Ms=%ld adaptOff=%.3f mipSkipped=%ld",
             fps, (long)swaps, (long)g_world, (long)g_ui, (long)lrg, (long)mss, (long)msc,
             (long)g_aniso, (long)g_mip, (long)g_samplerBinds, (long)g_stateBlocked,
-            (long)gapP95, (double)adaptOffNow);
+            (long)gapP95, (double)adaptOffNow, (long)msk);
 
         if (g_cfg.inLogStats) {
             Log("input: rawCalls=%ld rawMouse=%ld filtered=%ld clamped=%ld zeroed=%ld avgDx=%.1f avgDy=%.1f maxD=%ld regDevices=%ld keys=%ld wmInput=%ld",

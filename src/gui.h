@@ -49,6 +49,8 @@ int TxUiMsaaSamples();              // anti-aliasing cap: 1=off, 2=x2, 4=x4
 void TxUiSetMsaaSamples(int cap);
 bool TxUiPingOptimizationOn();
 void TxUiSetPingOptimization(bool on);
+bool TxUiFpsBoostOn();
+void TxUiSetFpsBoost(bool on);
 void TxGuiLog(const char* msg);
 bool TxUiHitVerifyOn();                              // [calibration] HitVerify
 void TxUiHitVerifyParams(int* roi, int* minCount);   // ROI width / pulse min px
