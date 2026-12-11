@@ -210,15 +210,16 @@ FgSnapshot CaptureForegroundSnapshot()
     s.freeFire = TxIsFreeFireForeground();
     GetClassNameW(s.fg, s.cls, 128);
     GetWindowTextW(s.fg, s.title, 256);
-    // Accept our own window (toggle-off) or ANY window owned by this
-    // process (the BlueStacks launcher/game window: opening the GUI there
-    // is harmless and must not depend on the guest-package tracker), or a
-    // BlueStacks player window from a helper process while Free Fire is
-    // displayed. (Field failure 2026-12-11: the Free-Fire-only gate
-    // silently rejected every press - pidMatch=1, freeFire=0, ours=0 -
-    // whenever the tracker missed the package.)
-    s.ours = (s.fg == g_hwnd) || s.pidMatch ||
-             (s.freeFire && IsBlueStacksPlayerWindow(s.cls, s.title));
+    // Accept our own window (toggle-off while the GUI itself is focused),
+    // or ONLY while Free Fire is the displayed guest app (in the launcher
+    // the hotkey is intentionally dead - by user request 2026-12-11).
+    // This relies on the guest tracker in main.cpp, whose Player.log path
+    // resolution was fixed the same day (SHGetFolderPathW); with the
+    // tracker working, freeFire is true exactly while FF is displayed.
+    // (Earlier field failure: the tracker silently never resolved its
+    // path, so this gate rejected every press - pidMatch=1, freeFire=0.)
+    s.ours = (s.fg == g_hwnd) ||
+             (s.freeFire && (s.pidMatch || IsBlueStacksPlayerWindow(s.cls, s.title)));
     return s;
 }
 

@@ -1631,9 +1631,9 @@ LONG TxGuiSwapsCount() { return g_swaps; }
 // BlueStacks logs `hcallOnActivityDisplayedClbk : package = <pkg>` every
 // time an Android app becomes the displayed guest app (Nova launcher at
 // boot, com.dts.freefireth when Free Fire runs, launcher again on exit).
-// We tail that log incrementally and track the last displayed package
-// (informational for the hotkey snapshot; the gate itself keys on our own
-// process window - see gui.cpp CaptureForegroundSnapshot).
+// We tail that log incrementally and track the last displayed package;
+// the GUI hotkey gate (gui.cpp CaptureForegroundSnapshot) opens the GUI
+// only while Free Fire is displayed (plus toggle-off on its own window).
 static CRITICAL_SECTION g_guestPkgCs;
 static bool g_guestPkgCsInit = false;
 static std::string g_guestPackage; // last displayed package ("" = unknown)
