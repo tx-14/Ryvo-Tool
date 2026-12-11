@@ -1,11 +1,11 @@
-// Ryvo Tool - version resource (v1.0.9)
+// Ryvo Tool - version resource (v1.1.10)
 #include <windows.h>
 
 LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
 
 1 VERSIONINFO
-FILEVERSION 1,0,9,0
-PRODUCTVERSION 1,0,9,0
+FILEVERSION 1,1,10,0
+PRODUCTVERSION 1,1,10,0
 FILEOS 0x40004
 FILETYPE 0x2
 FILESUBTYPE 0x0
@@ -16,12 +16,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "tx14"
             VALUE "FileDescription", "Ryvo Tool"
-            VALUE "FileVersion", "1.0.9.0"
+            VALUE "FileVersion", "1.1.10.0"
             VALUE "InternalName", "dinput8.dll"
             VALUE "LegalCopyright", "Copyright (c) 2026 tx14"
             VALUE "OriginalFilename", "dinput8.dll"
             VALUE "ProductName", "Ryvo Tool"
-            VALUE "ProductVersion", "1.0.9.0"
+            VALUE "ProductVersion", "1.1.10.0"
             VALUE "Comments", "Developer: tx14 | GitHub: https://github.com/tx-14 | Discord: https://discord.gg/gXu2uyXFx"
         END
     END
@@ -32,9 +32,11 @@ BEGIN
 END
 
 // Embedded UI font (SF Pro Arabic Semibold) for the calibration GUI.
-201 RCDATA "C:/Users/Administrator/Desktop/dlls/T1HAA-Graphics-Boost/assets/sfproar-semibold.ttf"
-202 RCDATA "C:/Users/Administrator/Desktop/dlls/T1HAA-Graphics-Boost/assets/sfproar-regular.ttf"
-203 RCDATA "C:/Users/Administrator/Desktop/dlls/T1HAA-Graphics-Boost/assets/sfpro-display-medium.ttf"
+// Paths are relative to this file; build.ps1/build-x86.ps1 compile this
+// resource from the project root so any checkout location works.
+201 RCDATA "assets/sfproar-semibold.ttf"
+202 RCDATA "assets/sfproar-regular.ttf"
+203 RCDATA "assets/sfpro-display-medium.ttf"
 
-// Embedded Ryvo Tool emblem (BMP, cropped from logo-source.png) for the GUI header.
-300 BITMAP "C:/Users/Administrator/Desktop/dlls/T1HAA-Graphics-Boost/assets/logo-ryvo.bmp"
+// Embedded Ryvo Tool emblem (BMP) for the GUI header.
+300 BITMAP "assets/logo-ryvo.bmp"

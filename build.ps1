@@ -1,12 +1,42 @@
-# Builds Ryvo Tool v1.0.9 (dinput8.dll) with the portable w64devkit toolchain.
+# Builds Ryvo Tool v1.1.10 (dinput8.dll x64) with a portable MinGW toolchain.
+# Toolchain location: -ToolchainRoot, else $env:RYVO_TOOLCHAIN, else the
+# legacy %TEMP%\opencode\toolchain layout. MinHook: -MinHookRoot, else
+# $env:RYVO_MINHOOK, else the vendored copy under third_party\minhook.
+param(
+    [string]$ToolchainRoot = $env:RYVO_TOOLCHAIN,
+    [string]$MinHookRoot   = $env:RYVO_MINHOOK
+)
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$tc   = "C:\Users\Administrator\AppData\Local\Temp\opencode\toolchain\w64devkit\w64devkit"
-$mh   = "C:\Users\Administrator\AppData\Local\Temp\opencode\toolchain\minhook\minhook-master"
+if (-not $ToolchainRoot) {
+    $candidates = @(
+        "C:\Users\Administrator\AppData\Local\Temp\opencode\toolchain\w64devkit\w64devkit",
+        "C:\Users\Administrator\AppData\Local\Temp\opencode\toolchain\w64devkit",
+        (Join-Path $env:TEMP "opencode\toolchain\w64devkit\w64devkit"),
+        (Join-Path $env:TEMP "opencode\toolchain\w64devkit")
+    )
+    foreach ($cand in $candidates) {
+        if (Test-Path (Join-Path $cand "bin\gcc.exe")) { $ToolchainRoot = $cand; break }
+    }
+    if (-not $ToolchainRoot) { $ToolchainRoot = $candidates[0] }
+}
+if (-not $MinHookRoot) {
+    $vendored = Join-Path $root "third_party\minhook"
+    if (Test-Path (Join-Path $vendored "include\MinHook.h")) { $MinHookRoot = $vendored }
+    else { $MinHookRoot = "C:\Users\Administrator\AppData\Local\Temp\opencode\toolchain\minhook\minhook-master" }
+}
+$tc   = $ToolchainRoot
+$mh   = $MinHookRoot
 $gcc  = Join-Path $tc "bin\gcc.exe"
 $gpp  = Join-Path $tc "bin\g++.exe"
 $windres = Join-Path $tc "bin\windres.exe"
+foreach ($req in @($gcc, $gpp, $windres, (Join-Path $mh "include\MinHook.h"), (Join-Path $mh "src\hook.c"))) {
+    if (-not (Test-Path $req)) {
+        throw "Missing build prerequisite: $req`nInstall w64devkit (https://github.com/skeeto/w64devkit) and pass -ToolchainRoot or set RYVO_TOOLCHAIN. MinHook is vendored under third_party\minhook (or pass -MinHookRoot / RYVO_MINHOOK)."
+    }
+}
+$env:PATH = (Join-Path $tc "bin") + ";" + $env:PATH
 
 $b = Join-Path $root "build"
 New-Item -ItemType Directory -Force -Path $b | Out-Null
@@ -38,13 +68,14 @@ if ($LASTEXITCODE -ne 0) { throw "g++ failed: gui.cpp" }
 $objs += $gui_o
 
 $ver_o = Join-Path $b "version.o"
-& $windres (Join-Path $root "version.rc") -O coff -o $ver_o
+Push-Location $root
+try { & $windres "version.rc" -O coff -o $ver_o } finally { Pop-Location }
 if ($LASTEXITCODE -ne 0) { throw "windres failed: version.rc" }
 $objs += $ver_o
 
 $out = Join-Path $root "dinput8.dll"
 & $gpp -shared -o $out @objs (Join-Path $root "exports.def") `
-    -lopengl32 -luser32 -lgdi32 -lws2_32 -lwinmm -lcomctl32 -lshell32 -lmsimg32 -static-libgcc -static-libstdc++ "-Wl,-s"
+    -lopengl32 -luser32 -lgdi32 -lws2_32 -lwinmm -lcomctl32 -lshell32 -lmsimg32 -lole32 -luuid -static-libgcc -static-libstdc++ "-Wl,-s"
 if ($LASTEXITCODE -ne 0) { throw "link failed" }
 
 Get-Item $out | Select-Object FullName, Length

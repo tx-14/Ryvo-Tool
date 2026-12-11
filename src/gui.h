@@ -2,6 +2,9 @@
 // config accessors implemented in main.cpp).
 #pragma once
 
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600 // GetTickCount64 etc. on the i686 MinGW headers
+#endif
 #include <windows.h>
 
 unsigned long long TxQpcNowUs();

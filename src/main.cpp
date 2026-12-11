@@ -35,11 +35,15 @@
 // WARNING: unsigned injected DLL. Use only on software you are allowed to modify.
 // May violate game/emulator terms of service. Use at your own risk.
 
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600 // inet_pton etc. on the i686 MinGW headers
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <mmsystem.h>
 #include <unknwn.h>
+#include <shlobj.h>
 #include <GL/gl.h>
 #include <cstdio>
 #include <cstdlib>
@@ -48,6 +52,9 @@
 #include <cstdarg>
 #include <cctype>
 #include <string>
+#include <mutex>
+#include <unordered_set>
+#include <unordered_map>
 #include "MinHook.h"
 #include "input_filter.h"
 #include "gui.h"
@@ -169,6 +176,9 @@ static bool PathIsReparsePointW(const wchar_t* path)
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 }
 
+static CRITICAL_SECTION g_logCs;
+static bool g_logCsInit = false;
+
 static void Log(const char* fmt, ...)
 {
     char buf[1024];
@@ -177,31 +187,32 @@ static void Log(const char* fmt, ...)
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
 
+    if (g_logCsInit) EnterCriticalSection(&g_logCs);
     OutputDebugStringA("[RYVO] ");
     OutputDebugStringA(buf);
     OutputDebugStringA("\n");
 
     wchar_t wpath[MAX_PATH];
-    if (!SiblingPathW(L"XAdyoGraphico.log", wpath, MAX_PATH))
-        return;
-    if (PathIsReparsePointW(wpath)) return; // planted link in the DLL dir: never follow it
-    char path[MAX_PATH];
-    WideToAcp(wpath, path, sizeof(path));
-
-    HANDLE h = CreateFileA(path, FILE_APPEND_DATA,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
-        DWORD w = 0;
-        WriteFile(h, buf, (DWORD)strlen(buf), &w, nullptr);
-        WriteFile(h, "\r\n", 2, &w, nullptr);
-        CloseHandle(h);
+    if (SiblingPathW(L"XAdyoGraphico.log", wpath, MAX_PATH) && !PathIsReparsePointW(wpath)) {
+        // One WriteFile for text+CRLF under the log lock: concurrent callers
+        // (worker/GUI/hooks) can no longer split each other's lines.
+        size_t len = strlen(buf);
+        if (len + 2 < sizeof(buf)) { buf[len++] = '\r'; buf[len++] = '\n'; }
+        HANDLE h = CreateFileW(wpath, FILE_APPEND_DATA,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD w = 0;
+            WriteFile(h, buf, (DWORD)len, &w, nullptr);
+            CloseHandle(h);
+        }
     }
+    if (g_logCsInit) LeaveCriticalSection(&g_logCs);
 }
 
 // ------------------------------- Config ------------------------------------
 struct Config {
-    float bias          = 2.25f;   // LOD bias for world textures (matches shipped INI default)
+    float bias          = 1.50f;   // LOD bias for world textures (matches shipped INI)
     float uiBias        = 0.0f;    // LOD bias for small (UI) textures
     int   minTexSize    = 256;     // min(w,h) >= this -> world texture
     bool  nearest       = false;   // force GL_NEAREST filtering
@@ -212,20 +223,21 @@ struct Config {
     bool  disableMultisample = true;
     bool  disableAniso  = true;    // clamp GL_TEXTURE_MAX_ANISOTROPY_EXT to 1
     bool  cheapMips     = true;    // trilinear -> bilinear mips
-    bool  samplerBias   = false;   // also bias sampler objects (risky for UI)
+    bool  samplerBias   = true;    // also bias sampler objects (matches shipped INI)
     int   statsSec      = 5;
-    float biasLarge     = 2.75f;   // LOD bias for huge textures (>= LargeTexSize)
-    int   largeTexSize  = 1024;    // min(w,h) >= this -> BiasLarge tier
+    float biasLarge     = 2.00f;   // LOD bias for huge textures (>= LargeTexSize)
+    int   largeTexSize  = 768;     // min(w,h) >= this -> BiasLarge tier
     bool  disableMsaaClamp = true; // legacy flag, kept in sync with msaaMaxSamples==1
     int   msaaMaxSamples   = 1;    // anti-aliasing cap: 1=off, 2, 4 (0=legacy unlimited)
-    bool  adaptive        = false; // adaptive bias governor (Worker-driven)
+    bool  adaptive        = false; // adaptive bias governor (opt-in; shipped off so detail stays constant)
     float adaptiveMinFps  = 50.0f; // below this fps, raise bias offset
-    float adaptiveMaxBias = 3.25f; // ceiling for world-tier effective bias
+    float adaptiveMaxBias = 2.25f; // ceiling for world-tier effective bias
     bool  fpsBoost          = false; // Settings "FPS Boost": vsync off + skip mip generation
+    bool  allowWrapperGlHooks = false; // install GL hooks even with non-system opengl32 (ReShade wrapper)
 
     // ---- network latency trim (host process sockets) ----
     bool  netEnabled      = false;
-    bool  netNoDelay      = true;  // TCP_NODELAY after connect
+    bool  netNoDelay      = false; // TCP_NODELAY after connect (shipped INI: off)
     bool  netTimerRes     = false; // timeBeginPeriod(1)
     bool  netPriorityBoost = false;
     bool  netLogStats     = true;
@@ -234,8 +246,8 @@ struct Config {
 
     // ---- input stabilizer (raw mouse deltas) ----
     bool  inEnabled     = true;    // master switch (0 = perfect pass-through)
-    int   inDeadzone    = 1;       // counts; per-axis |delta| <= this -> 0 (embedded best default)
-    float inSmooth      = 0.08f;   // 0..0.95 EMA weight (higher = smoother/laggier; embedded best)
+    int   inDeadzone    = 0;       // counts; residual-carry deadzone (shipped 0 = direct slow aim)
+    float inSmooth      = 0.03f;   // 0..0.95 EMA weight (higher = smoother/laggier; shipped light)
     int   inSpikeClamp  = 400;     // 0 = off; clamp per-axis delta to +/- this (embedded best)
     bool  inLogStats    = true;
     bool  inCursorFilter = true;   // filter GetCursorPos polls (qwindows only)
@@ -249,7 +261,7 @@ struct Config {
     int   uiHotkeyMods   = 0;      // MOD_* bitmask (ALT=1 CONTROL=2 SHIFT=4)
     bool  uiSound        = true;   // ring sound when measurement finishes
     // Phase 0 hit verification (diagnostic: counters logged, never applied)
-    bool  hvEnabled      = true;   // [calibration] HitVerify (0 = off)
+    bool  hvEnabled      = false;  // [calibration] HitVerify (opt-in diagnostic; shipped off)
     int   hvRoi          = 160;    // [calibration] HitVerifyRoi (center width px)
     int   hvMinCount     = 20;     // [calibration] HitVerifyMinCount (new px/pulse)
 };
@@ -263,10 +275,18 @@ static void CfgUnlock() { if (g_cfgCsInit) LeaveCriticalSection(&g_cfgCs); }
 // hot-reload + shutdown + session state
 static wchar_t g_iniPathW[MAX_PATH] = {0};
 static FILETIME g_iniWriteTime = {};
+static volatile LONG g_iniWriteHold = 0; // >0 while a GUI setter writes several keys
 static volatile LONG g_stopWorker = 0;
 static HANDLE g_workerThread = nullptr;
 static bool g_timerBegun = false;
+static CRITICAL_SECTION g_timerCs;
+static bool g_timerCsInit = false;
+static DWORD g_prevPrioClass = 0;
+static bool g_prioBoosted = false;
 static volatile LONG g_dnsApplyRequested = 0; // 1=worker should apply saved/probe-once DNS
+static DWORD g_dnsRetryTick = 0;
+static LONG g_dnsRetries = 0;
+static thread_local bool g_inDnsProbe = false; // own probes bypass net hooks (declared early: DNS section precedes net hooks)
 static void ApplyTimerPriority();
 static volatile LONG g_adaptOffsetMilli = 0;
 static volatile LONG g_largeTexTotal = 0;
@@ -279,25 +299,62 @@ static volatile LONG g_sessActive = 0;
 static volatile LONG g_sessFpsTenths = 0;
 static volatile LONG g_sessMaxFpsTenths = 0;
 
-static float IniFloat(const char* sec, const char* key, float def, const char* file)
+// Wide INI readers (file path may contain non-ACP characters). sec/key stay
+// ANSI literals (converted here); values must parse COMPLETELY or the
+// default is used - garbage like "Bias=abc" must not silently become 0.
+static bool IniReadWide(const char* sec, const char* key, const wchar_t* file,
+                        wchar_t* out, DWORD outChars)
 {
-    char buf[64] = {0};
-    GetPrivateProfileStringA(sec, key, "", buf, sizeof(buf), file);
-    if (buf[0] == 0) return def;
-    float v = (float)atof(buf);
-    return std::isfinite(v) ? v : def; // NaN/inf spellings fall back to default
+    wchar_t wsec[64] = {0}, wkey[64] = {0};
+    MultiByteToWideChar(CP_ACP, 0, sec, -1, wsec, (int)_countof(wsec));
+    MultiByteToWideChar(CP_ACP, 0, key, -1, wkey, (int)_countof(wkey));
+    DWORD n = GetPrivateProfileStringW(wsec, wkey, L"", out, outChars, file);
+    return n > 0 && out[0] != 0;
 }
-static int IniInt(const char* sec, const char* key, int def, const char* file)
+static bool IniParseTailClean(const wchar_t* end)
 {
-    char buf[64] = {0};
-    GetPrivateProfileStringA(sec, key, "", buf, sizeof(buf), file);
-    if (buf[0] == 0) return def;
-    return atoi(buf);
+    while (*end == L' ' || *end == L'\t') ++end;
+    return *end == 0;
+}
+static float IniFloat(const char* sec, const char* key, float def, const wchar_t* file)
+{
+    wchar_t buf[64] = {0};
+    if (!IniReadWide(sec, key, file, buf, (DWORD)_countof(buf))) return def;
+    wchar_t* end = nullptr;
+    double v = wcstod(buf, &end);
+    if (end == buf || !IniParseTailClean(end)) return def;
+    float fv = (float)v;
+    return std::isfinite(fv) ? fv : def; // NaN/inf spellings fall back to default
+}
+static int IniInt(const char* sec, const char* key, int def, const wchar_t* file)
+{
+    wchar_t buf[64] = {0};
+    if (!IniReadWide(sec, key, file, buf, (DWORD)_countof(buf))) return def;
+    wchar_t* end = nullptr;
+    long v = wcstol(buf, &end, 10);
+    if (end == buf || !IniParseTailClean(end)) return def;
+    if (v > 2147483647L || v < -2147483647L - 1) return def;
+    return (int)v;
+}
+
+// Single source of truth for embedded defaults: LoadConfig starts from these
+// (not from the live config), so deleting a key from the INI resets it.
+static const Config& DefaultConfig()
+{
+    static const Config d;
+    return d;
+}
+static Config SnapshotCfg()
+{
+    CfgLock();
+    Config c = g_cfg;
+    CfgUnlock();
+    return c;
 }
 
 static void LoadConfig()
 {
-    Config next = g_cfg; // parse+sanitize locally; publish atomically at end
+    Config next = DefaultConfig(); // parse+sanitize locally; publish atomically at end
     wchar_t wpath[MAX_PATH];
     if (!SiblingPathW(L"tx14Graphico.ini", wpath, MAX_PATH)) return;
 
@@ -312,9 +369,6 @@ static void LoadConfig()
             legacyIni = true;
         }
     }
-
-    char path[MAX_PATH];
-    WideToAcp(wpath, path, sizeof(path));
 
     // remember chosen INI (hot-reload watch in Worker)
     wcscpy_s(g_iniPathW, MAX_PATH, wpath);
@@ -331,24 +385,24 @@ static void LoadConfig()
     else if (!haveIni)
         Log("WARNING: tx14Graphico.ini not found next to DLL; using built-in defaults");
 
-    next.bias             = IniFloat("graphics", "Bias",              next.bias, path);
-    next.uiBias           = IniFloat("graphics", "UIBias",            next.uiBias, path);
-    next.minTexSize       = IniInt  ("graphics", "MinTexSize",        next.minTexSize, path);
-    next.nearest          = IniInt  ("graphics", "Nearest",           0, path) != 0;
-    next.disableFog       = IniInt  ("graphics", "DisableFog",        0, path) != 0;
-    next.disableLighting  = IniInt  ("graphics", "DisableLighting",   0, path) != 0;
-    next.disableDither    = IniInt  ("graphics", "DisableDither",     1, path) != 0;
-    next.disableSmoothing = IniInt  ("graphics", "DisableSmoothing",  1, path) != 0;
-    next.disableMultisample = IniInt("graphics", "DisableMultisample",1, path) != 0;
-    next.disableAniso     = IniInt  ("graphics", "DisableAniso",      1, path) != 0;
-    next.cheapMips        = IniInt  ("graphics", "CheapMips",         1, path) != 0;
-    next.samplerBias      = IniInt  ("graphics", "SamplerBias",       0, path) != 0;
-    next.statsSec         = IniInt  ("graphics", "StatsSec",          5, path);
-    next.biasLarge        = IniFloat("graphics", "BiasLarge",         next.biasLarge, path);
-    next.largeTexSize     = IniInt  ("graphics", "LargeTexSize",      next.largeTexSize, path);
-    next.disableMsaaClamp = IniInt  ("graphics", "DisableMsaaClamp",  1, path) != 0;
+    next.bias             = IniFloat("graphics", "Bias",              next.bias, wpath);
+    next.uiBias           = IniFloat("graphics", "UIBias",            next.uiBias, wpath);
+    next.minTexSize       = IniInt  ("graphics", "MinTexSize",        next.minTexSize, wpath);
+    next.nearest          = IniInt  ("graphics", "Nearest",           0, wpath) != 0;
+    next.disableFog       = IniInt  ("graphics", "DisableFog",        0, wpath) != 0;
+    next.disableLighting  = IniInt  ("graphics", "DisableLighting",   0, wpath) != 0;
+    next.disableDither    = IniInt  ("graphics", "DisableDither",     1, wpath) != 0;
+    next.disableSmoothing = IniInt  ("graphics", "DisableSmoothing",  1, wpath) != 0;
+    next.disableMultisample = IniInt("graphics", "DisableMultisample",1, wpath) != 0;
+    next.disableAniso     = IniInt  ("graphics", "DisableAniso",      1, wpath) != 0;
+    next.cheapMips        = IniInt  ("graphics", "CheapMips",         1, wpath) != 0;
+    next.samplerBias      = IniInt  ("graphics", "SamplerBias",       next.samplerBias, wpath) != 0;
+    next.statsSec         = IniInt  ("graphics", "StatsSec",          5, wpath);
+    next.biasLarge        = IniFloat("graphics", "BiasLarge",         next.biasLarge, wpath);
+    next.largeTexSize     = IniInt  ("graphics", "LargeTexSize",      next.largeTexSize, wpath);
+    next.disableMsaaClamp = IniInt  ("graphics", "DisableMsaaClamp",  1, wpath) != 0;
     {
-        int ms = IniInt("graphics", "MsaaSamples", -1, path);
+        int ms = IniInt("graphics", "MsaaSamples", -1, wpath);
         if (ms < 0) next.msaaMaxSamples = next.disableMsaaClamp ? 1 : 0; // legacy derivation
         else if (ms == 0) next.msaaMaxSamples = 0;
         else if (ms == 1) next.msaaMaxSamples = 1;
@@ -357,55 +411,58 @@ static void LoadConfig()
         if (next.msaaMaxSamples > 1) next.disableMultisample = false;
         next.disableMsaaClamp = (next.msaaMaxSamples == 1);
     }
-    next.adaptive         = IniInt  ("graphics", "Adaptive",          0, path) != 0;
-    next.adaptiveMinFps   = IniFloat("graphics", "AdaptiveMinFps",    next.adaptiveMinFps, path);
-    next.adaptiveMaxBias  = IniFloat("graphics", "AdaptiveMaxBias",   next.adaptiveMaxBias, path);
-    next.fpsBoost         = IniInt  ("graphics", "FpsBoost",          0, path) != 0;
+    next.adaptive         = IniInt  ("graphics", "Adaptive",          next.adaptive ? 1 : 0, wpath) != 0;
+    next.adaptiveMinFps   = IniFloat("graphics", "AdaptiveMinFps",    next.adaptiveMinFps, wpath);
+    next.adaptiveMaxBias  = IniFloat("graphics", "AdaptiveMaxBias",   next.adaptiveMaxBias, wpath);
+    next.fpsBoost         = IniInt  ("graphics", "FpsBoost",          0, wpath) != 0;
+    next.allowWrapperGlHooks = IniInt("graphics", "AllowWrapperGlHooks", next.allowWrapperGlHooks ? 1 : 0, wpath) != 0;
 
     // ---- network latency trim ----
-    next.netEnabled       = IniInt  ("network", "Enabled",       0, path) != 0;
-    next.netNoDelay       = IniInt  ("network", "NoDelay",       1, path) != 0;
-    next.netTimerRes      = IniInt  ("network", "TimerRes",      0, path) != 0;
-    next.netPriorityBoost = IniInt  ("network", "PriorityBoost", 0, path) != 0;
-    next.netLogStats      = IniInt  ("network", "LogStats",      1, path) != 0;
+    next.netEnabled       = IniInt  ("network", "Enabled",       0, wpath) != 0;
+    next.netNoDelay       = IniInt  ("network", "NoDelay",       next.netNoDelay ? 1 : 0, wpath) != 0;
+    next.netTimerRes      = IniInt  ("network", "TimerRes",      0, wpath) != 0;
+    next.netPriorityBoost = IniInt  ("network", "PriorityBoost", 0, wpath) != 0;
+    next.netLogStats      = IniInt  ("network", "LogStats",      1, wpath) != 0;
     {
         char dns[64] = {};
-        GetPrivateProfileStringA("network", "BestDns", "", dns, sizeof(dns), path);
+        wchar_t dnsW[64] = {};
+        GetPrivateProfileStringW(L"network", L"BestDns", L"", dnsW, (DWORD)_countof(dnsW), wpath);
+        WideCharToMultiByte(CP_ACP, 0, dnsW, -1, dns, sizeof(dns), nullptr, nullptr);
         next.bestDns = dns;
-        next.bestDnsMs = IniFloat("network", "BestDnsMs", -1.0f, path);
+        next.bestDnsMs = IniFloat("network", "BestDnsMs", -1.0f, wpath);
         if (next.bestDns.size() > 15) next.bestDns.clear();
         if (!std::isfinite(next.bestDnsMs) || next.bestDnsMs < 0.0) next.bestDnsMs = -1.0;
     }
 
     // ---- input stabilizer ----
-    next.inEnabled        = IniInt  ("input", "Enabled",    1, path) != 0;
-    next.inDeadzone       = IniInt  ("input", "Deadzone",   0, path);
-    next.inSmooth         = IniFloat("input", "Smooth",     next.inSmooth, path);
-    next.inSpikeClamp     = IniInt  ("input", "SpikeClamp", 0, path);
-    next.inLogStats       = IniInt  ("input", "LogStats",   1, path) != 0;
-    next.inCursorFilter   = IniInt  ("input", "CursorFilter", 1, path) != 0;
-    next.inWmFilter       = IniInt  ("input", "WmFilter",   1, path) != 0;
-    next.inCursorSnap     = IniInt  ("input", "CursorSnap", 400, path);
-    next.inCursorResyncMs = IniInt  ("input", "CursorResyncMs", 600, path);
-    next.inHGain          = IniFloat("input", "HGain",          next.inHGain, path);
-    next.inVGain          = IniFloat("input", "VGain",          next.inVGain, path);
-    next.inLowLatency     = IniInt  ("input", "LowLatency",     0, path) != 0;
-    next.uiHotkeyVk       = IniInt  ("ui", "HotkeyVk",       VK_PRIOR, path);
-    next.uiHotkeyMods     = IniInt  ("ui", "HotkeyMods",     0, path);
-    next.uiSound          = IniInt  ("ui", "Sound",          1, path) != 0;
+    next.inEnabled        = IniInt  ("input", "Enabled",    1, wpath) != 0;
+    next.inDeadzone       = IniInt  ("input", "Deadzone",   next.inDeadzone, wpath);
+    next.inSmooth         = IniFloat("input", "Smooth",     next.inSmooth, wpath);
+    next.inSpikeClamp     = IniInt  ("input", "SpikeClamp", next.inSpikeClamp, wpath);
+    next.inLogStats       = IniInt  ("input", "LogStats",   1, wpath) != 0;
+    next.inCursorFilter   = IniInt  ("input", "CursorFilter", 1, wpath) != 0;
+    next.inWmFilter       = IniInt  ("input", "WmFilter",   1, wpath) != 0;
+    next.inCursorSnap     = IniInt  ("input", "CursorSnap", 400, wpath);
+    next.inCursorResyncMs = IniInt  ("input", "CursorResyncMs", 600, wpath);
+    next.inHGain          = IniFloat("input", "HGain",          next.inHGain, wpath);
+    next.inVGain          = IniFloat("input", "VGain",          next.inVGain, wpath);
+    next.inLowLatency     = IniInt  ("input", "LowLatency",     0, wpath) != 0;
+    next.uiHotkeyVk       = IniInt  ("ui", "HotkeyVk",       VK_PRIOR, wpath);
+    next.uiHotkeyMods     = IniInt  ("ui", "HotkeyMods",     0, wpath);
+    next.uiSound          = IniInt  ("ui", "Sound",          1, wpath) != 0;
 
     // ---- Phase 0 hit verification (diagnostic only) ----
-    next.hvEnabled        = IniInt  ("calibration", "HitVerify",         1, path) != 0;
-    next.hvRoi            = IniInt  ("calibration", "HitVerifyRoi",      next.hvRoi, path);
-    next.hvMinCount       = IniInt  ("calibration", "HitVerifyMinCount", next.hvMinCount, path);
+    next.hvEnabled        = IniInt  ("calibration", "HitVerify",         1, wpath) != 0;
+    next.hvRoi            = IniInt  ("calibration", "HitVerifyRoi",      next.hvRoi, wpath);
+    next.hvMinCount       = IniInt  ("calibration", "HitVerifyMinCount", next.hvMinCount, wpath);
 
     // sanitize (finite guards first: NaN comparisons are all false)
-    if (!std::isfinite(next.bias)) next.bias = 2.25f;
+    if (!std::isfinite(next.bias)) next.bias = 1.50f;
     if (!std::isfinite(next.uiBias)) next.uiBias = 0.0f;
-    if (!std::isfinite(next.biasLarge)) next.biasLarge = 2.75f;
+    if (!std::isfinite(next.biasLarge)) next.biasLarge = 2.00f;
     if (!std::isfinite(next.inSmooth)) next.inSmooth = 0.03f;
     if (!std::isfinite(next.adaptiveMinFps)) next.adaptiveMinFps = 50.0f;
-    if (!std::isfinite(next.adaptiveMaxBias)) next.adaptiveMaxBias = 3.25f;
+    if (!std::isfinite(next.adaptiveMaxBias)) next.adaptiveMaxBias = 2.25f;
     if (!std::isfinite(next.inHGain) || next.inHGain <= 0.0f) next.inHGain = 1.0f;
     if (!std::isfinite(next.inVGain) || next.inVGain <= 0.0f) next.inVGain = 1.0f;
     if (next.bias < -2.0f) next.bias = -2.0f;
@@ -496,10 +553,13 @@ static void IniWriteIntW(const wchar_t* sec, const wchar_t* key, int v)
 static void IniWriteDoubleW(const wchar_t* sec, const wchar_t* key, double v)
 {
     wchar_t b[64];
-    swprintf_s(b, L"%.2f", v);
+    swprintf_s(b, L"%.4f", v);
     for (wchar_t* p = b; *p; ++p) if (*p == L',') *p = L'.'; // locale-proof decimal point
     IniWriteW(sec, key, b);
 }
+
+static void IniHoldBegin() { InterlockedIncrement(&g_iniWriteHold); }
+static void IniHoldEnd() { InterlockedDecrement(&g_iniWriteHold); }
 
 int TxUiHotkeyVk() { CfgLock(); int v = g_cfg.uiHotkeyVk; CfgUnlock(); return v; }
 int TxUiHotkeyMods() { CfgLock(); int v = g_cfg.uiHotkeyMods; CfgUnlock(); return v; }
@@ -520,6 +580,7 @@ int TxUiMsaaSamples() { CfgLock(); int v = g_cfg.msaaMaxSamples; CfgUnlock(); re
 bool TxUiPingOptimizationOn() { CfgLock(); bool v = g_cfg.netEnabled; CfgUnlock(); return v; }
 void TxUiSetPingOptimization(bool on)
 {
+    IniHoldBegin();
     CfgLock();
     g_cfg.netEnabled = on;
     g_cfg.netNoDelay = on;
@@ -534,6 +595,7 @@ void TxUiSetPingOptimization(bool on)
     bool dnsSaved = false;
     CfgLock(); dnsSaved = !g_cfg.bestDns.empty(); CfgUnlock();
     Log("ping optimization toggled: enabled=%d dnsSaved=%d", (int)on, (int)dnsSaved);
+    IniHoldEnd();
 }
 bool TxUiFpsBoostOn() { CfgLock(); bool v = g_cfg.fpsBoost; CfgUnlock(); return v; }
 void TxUiSetFpsBoost(bool on)
@@ -544,6 +606,7 @@ void TxUiSetFpsBoost(bool on)
 }
 void TxUiSetMsaaSamples(int cap)
 {
+    IniHoldBegin();
     if (cap != 1 && cap != 2 && cap != 4) cap = 1; // GUI offers Off/x2/x4 only
     CfgLock();
     g_cfg.msaaMaxSamples = cap;
@@ -554,17 +617,20 @@ void TxUiSetMsaaSamples(int cap)
     IniWriteIntW(L"graphics", L"DisableMsaaClamp", cap == 1 ? 1 : 0);
     IniWriteIntW(L"graphics", L"DisableMultisample", cap == 1 ? 1 : 0);
     Log("anti-aliasing set: MsaaSamples=%d", cap);
+    IniHoldEnd();
 }
 void TxUiBiasGains(double& bias, double& biasLarge) { CfgLock(); bias = g_cfg.bias; biasLarge = g_cfg.biasLarge; CfgUnlock(); }
 
 void TxUiSetHotkey(int vk, int mods)
 {
+    IniHoldBegin();
     CfgLock();
     g_cfg.uiHotkeyVk = vk;
     g_cfg.uiHotkeyMods = mods & 7;
     CfgUnlock();
     IniWriteIntW(L"ui", L"HotkeyVk", vk);
     IniWriteIntW(L"ui", L"HotkeyMods", mods & 7);
+    IniHoldEnd();
 }
 
 void TxUiSetSound(bool on)
@@ -591,7 +657,8 @@ void TxUiSetBiasLive(double bias, double biasLarge)
 
 void TxUiSetBias(double bias, double biasLarge)
 {
-    if (!std::isfinite(bias) || !std::isfinite(biasLarge)) return;
+    IniHoldBegin();
+    if (!std::isfinite(bias) || !std::isfinite(biasLarge)) { IniHoldEnd(); return; }
     if (bias < -2.0) bias = -2.0; if (bias > 4.0) bias = 4.0;
     if (biasLarge < -2.0) biasLarge = -2.0; if (biasLarge > 4.0) biasLarge = 4.0;
     CfgLock();
@@ -600,6 +667,7 @@ void TxUiSetBias(double bias, double biasLarge)
     CfgUnlock();
     IniWriteDoubleW(L"graphics", L"Bias", bias);
     IniWriteDoubleW(L"graphics", L"BiasLarge", biasLarge);
+    IniHoldEnd();
 }
 
 bool TxUiCalApplied()
@@ -609,6 +677,7 @@ bool TxUiCalApplied()
 
 void TxUiApplyGains(double hGain, double vGain)
 {
+    IniHoldBegin();
     if (!std::isfinite(hGain) || hGain <= 0) hGain = 1.0;
     if (!std::isfinite(vGain) || vGain <= 0) vGain = 1.0;
     if (hGain < 0.1) hGain = 0.1; if (hGain > 4.0) hGain = 4.0;
@@ -626,6 +695,7 @@ void TxUiApplyGains(double hGain, double vGain)
     g_cfg.inHGain = (float)hGain;
     g_cfg.inVGain = (float)vGain;
     CfgUnlock();
+    IniHoldEnd();
 }
 
 void TxUiInputParams(double& smooth, int& deadzone, int& spikeClamp,
@@ -653,6 +723,7 @@ void TxUiApplyCalibration(double hGain, double vGain,
                           bool hasCursorSnap, int cursorSnap,
                           bool hasCursorResyncMs, int cursorResyncMs)
 {
+    IniHoldBegin();
     if (!std::isfinite(hGain) || hGain <= 0) hGain = 1.0;
     if (!std::isfinite(vGain) || vGain <= 0) vGain = 1.0;
     if (hGain < 0.1) hGain = 0.1; if (hGain > 4.0) hGain = 4.0;
@@ -704,6 +775,7 @@ void TxUiApplyCalibration(double hGain, double vGain,
     if (hasCursorSnap) g_cfg.inCursorSnap = cursorSnap;
     if (hasCursorResyncMs) g_cfg.inCursorResyncMs = cursorResyncMs;
     CfgUnlock();
+    IniHoldEnd();
 }
 
 void TxUiRestoreGains()
@@ -718,29 +790,42 @@ void TxUiRestoreGains()
     if (!std::isfinite(pv) || pv <= 0) pv = 1.0;
     if (ph < 0.1) ph = 0.1; if (ph > 4.0) ph = 4.0;
     if (pv < 0.1) pv = 0.1; if (pv > 4.0) pv = 4.0;
-    // Gains return to pre-calibration values; the five stabilizer params
-    // return to the DLL's embedded best defaults (same values as the Config
-    // defaults), and LowLatency to its pre-calibration value.
+    // Everything returns to the values saved at first Apply under
+    // [calibration] Prev* (embedded defaults only if never saved).
+    IniHoldBegin();
+    double pSmooth = 0.03;
+    if (GetPrivateProfileStringW(L"calibration", L"PrevSmooth", L"0.03", buf, 64, g_iniPathW)) pSmooth = _wtof(buf);
+    if (!std::isfinite(pSmooth) || pSmooth < 0.0) pSmooth = 0.03;
+    if (pSmooth > 0.95) pSmooth = 0.95;
+    int pDz = GetPrivateProfileIntW(L"calibration", L"PrevDeadzone", 0, g_iniPathW);
+    if (pDz < 0) pDz = 0; if (pDz > 64) pDz = 64;
+    int pSpike = GetPrivateProfileIntW(L"calibration", L"PrevSpikeClamp", 400, g_iniPathW);
+    if (pSpike < 0) pSpike = 0; if (pSpike > 4096) pSpike = 4096;
+    int pSnap = GetPrivateProfileIntW(L"calibration", L"PrevCursorSnap", 400, g_iniPathW);
+    if (pSnap < 0) pSnap = 0; if (pSnap > 8192) pSnap = 8192;
+    int pResync = GetPrivateProfileIntW(L"calibration", L"PrevCursorResyncMs", 600, g_iniPathW);
+    if (pResync < 0) pResync = 0; if (pResync > 10000) pResync = 10000;
     const int prevLow = GetPrivateProfileIntW(L"calibration", L"PrevLowLatency", 0, g_iniPathW);
     IniWriteDoubleW(L"input", L"HGain", ph);
     IniWriteDoubleW(L"input", L"VGain", pv);
-    IniWriteDoubleW(L"input", L"Smooth", 0.08);
-    IniWriteIntW(L"input", L"Deadzone", 1);
-    IniWriteIntW(L"input", L"SpikeClamp", 400);
-    IniWriteIntW(L"input", L"CursorSnap", 400);
-    IniWriteIntW(L"input", L"CursorResyncMs", 600);
+    IniWriteDoubleW(L"input", L"Smooth", pSmooth);
+    IniWriteIntW(L"input", L"Deadzone", pDz);
+    IniWriteIntW(L"input", L"SpikeClamp", pSpike);
+    IniWriteIntW(L"input", L"CursorSnap", pSnap);
+    IniWriteIntW(L"input", L"CursorResyncMs", pResync);
     IniWriteIntW(L"input", L"LowLatency", prevLow ? 1 : 0);
     IniWriteIntW(L"calibration", L"Applied", 0);
     CfgLock();
     g_cfg.inHGain = (float)ph;
     g_cfg.inVGain = (float)pv;
-    g_cfg.inSmooth = 0.08f;
-    g_cfg.inDeadzone = 1;
-    g_cfg.inSpikeClamp = 400;
-    g_cfg.inCursorSnap = 400;
-    g_cfg.inCursorResyncMs = 600;
+    g_cfg.inSmooth = (float)pSmooth;
+    g_cfg.inDeadzone = pDz;
+    g_cfg.inSpikeClamp = pSpike;
+    g_cfg.inCursorSnap = pSnap;
+    g_cfg.inCursorResyncMs = pResync;
     g_cfg.inLowLatency = (prevLow != 0);
     CfgUnlock();
+    IniHoldEnd();
 }
 
 // ------------------------------- Proxy -------------------------------------
@@ -856,6 +941,8 @@ static PFN_glTexImage2DMultisample        o_glTexImage2DMultisample = nullptr;
 static PFN_glTexImage2DMultisampleArray   o_glTexImage2DMultisampleArray = nullptr;
 static PFN_glGenerateMipmap               o_glGenerateMipmap = nullptr;
 static PFN_wglSwapIntervalEXT             o_wglSwapIntervalEXT = nullptr;
+typedef HGLRC (WINAPI *PFN_wglGetCurrentContext)(void);
+static PFN_wglGetCurrentContext           o_wglGetCurrentContext = nullptr;
 static volatile LONG g_mipSkipped = 0;
 static volatile LONG g_vsyncForcedLogged = 0;
 
@@ -867,12 +954,14 @@ static volatile LONG g_mip          = 0;
 static volatile LONG g_samplerBinds = 0;
 static volatile LONG g_stateBlocked = 0;
 static volatile LONG g_initState    = 0;
+static HGLRC        g_initCtxs[64]  = {};
+static int          g_initCtxCount  = 0; // guarded by g_hookCs
 static volatile LONG g_largeTex     = 0;
 static volatile LONG g_msaaClamped  = 0;
 static volatile LONG g_msaaSeen     = 0;
 
 // ---- hook bookkeeping ------------------------------------------------------
-#define MAX_HOOKS 40
+#define MAX_HOOKS 64
 struct HookRec { char name[40]; void* target; void* detour; };
 static HookRec          g_recs[MAX_HOOKS];
 static int              g_recCount = 0;
@@ -884,11 +973,12 @@ static void* InstallByName(const char* name, void* target);
 
 static bool IsBlocked(GLenum cap)
 {
-    if (g_cfg.disableFog       && cap == GL_FOG) return true;
-    if (g_cfg.disableLighting  && cap == GL_LIGHTING) return true;
-    if (g_cfg.disableDither    && cap == GL_DITHER) return true;
-    if (g_cfg.disableSmoothing && (cap == GL_POLYGON_SMOOTH || cap == GL_LINE_SMOOTH || cap == GL_POINT_SMOOTH)) return true;
-    if (g_cfg.disableMultisample && cap == GL_MULTISAMPLE) return true;
+    const Config c = SnapshotCfg();
+    if (c.disableFog       && cap == GL_FOG) return true;
+    if (c.disableLighting  && cap == GL_LIGHTING) return true;
+    if (c.disableDither    && cap == GL_DITHER) return true;
+    if (c.disableSmoothing && (cap == GL_POLYGON_SMOOTH || cap == GL_LINE_SMOOTH || cap == GL_POINT_SMOOTH)) return true;
+    if (c.disableMultisample && cap == GL_MULTISAMPLE) return true;
     return false;
 }
 
@@ -921,15 +1011,16 @@ static void ApplyBias(GLenum target, GLsizei w, GLsizei h)
     if (w <= 0 || h <= 0) return;
     if (!BiasSupported(target)) return;
 
+    const Config cfg = SnapshotCfg();
     int m = (w < h) ? w : h;
-    bool large = (m >= g_cfg.largeTexSize);
-    bool world = (m >= g_cfg.minTexSize);
-    float b = large ? g_cfg.biasLarge : (world ? g_cfg.bias : g_cfg.uiBias);
+    bool large = (m >= cfg.largeTexSize);
+    bool world = (m >= cfg.minTexSize);
+    float b = large ? cfg.biasLarge : (world ? cfg.bias : cfg.uiBias);
     if (world) {
         long offM = InterlockedCompareExchange(&g_adaptOffsetMilli, 0, 0);
         b += (float)offM / 1000.0f;
     }
-    if (!std::isfinite(b)) b = world ? g_cfg.bias : g_cfg.uiBias;
+    if (!std::isfinite(b)) b = world ? cfg.bias : cfg.uiBias;
     if (b < -2.0f) b = -2.0f;
     if (b > 4.0f) b = 4.0f;
 
@@ -943,9 +1034,7 @@ static void ApplyBias(GLenum target, GLsizei w, GLsizei h)
     else       InterlockedIncrement(&g_ui);
     if (large) { InterlockedIncrement(&g_largeTex); InterlockedIncrement(&g_largeTexTotal); }
 
-    if (world && g_cfg.samplerBias) {
-        // best effort: sampler objects override per-texture bias
-    }
+    // Sampler-object bias is handled in Detour_glBindSampler.
 }
 
 // ---- detours --------------------------------------------------------------
@@ -974,7 +1063,7 @@ static void APIENTRY Detour_glTexStorage2D(GLenum target, GLsizei levels, GLenum
 
 static void APIENTRY Detour_glTexParameterf(GLenum target, GLenum pname, GLfloat param)
 {
-    if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT && g_cfg.disableAniso) {
+    if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT && SnapshotCfg().disableAniso) {
         param = 1.0f;
         InterlockedIncrement(&g_aniso);
     }
@@ -983,21 +1072,22 @@ static void APIENTRY Detour_glTexParameterf(GLenum target, GLenum pname, GLfloat
 
 static void APIENTRY Detour_glTexParameteri(GLenum target, GLenum pname, GLint param)
 {
+    const Config cfg = SnapshotCfg();
     if (pname == GL_TEXTURE_MIN_FILTER) {
-        if (g_cfg.fpsBoost) {
+        if (cfg.fpsBoost) {
             // Mip generation is skipped under FPS Boost: force a non-mip
             // filter so textures stay complete (never incomplete/black).
-            param = g_cfg.nearest ? GL_NEAREST : GL_LINEAR;
+            param = cfg.nearest ? GL_NEAREST : GL_LINEAR;
             InterlockedIncrement(&g_mip);
-        } else if (g_cfg.nearest) {
+        } else if (cfg.nearest) {
             param = GL_NEAREST;
-        } else if (g_cfg.cheapMips && param == GL_LINEAR_MIPMAP_LINEAR) {
+        } else if (cfg.cheapMips && param == GL_LINEAR_MIPMAP_LINEAR) {
             param = GL_LINEAR_MIPMAP_NEAREST;
             InterlockedIncrement(&g_mip);
         }
-    } else if (pname == GL_TEXTURE_MAG_FILTER && g_cfg.nearest) {
+    } else if (pname == GL_TEXTURE_MAG_FILTER && cfg.nearest) {
         param = GL_NEAREST;
-    } else if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT && g_cfg.disableAniso) {
+    } else if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT && cfg.disableAniso) {
         param = 1;
         InterlockedIncrement(&g_aniso);
     }
@@ -1020,15 +1110,16 @@ static void APIENTRY Detour_glBindSampler(GLuint unit, GLuint sampler)
 {
     if (sampler != 0) {
         InterlockedIncrement(&g_samplerBinds);
-        if (g_cfg.samplerBias && o_glSamplerParameterf)
-            o_glSamplerParameterf(sampler, GL_TEXTURE_LOD_BIAS, g_cfg.bias);
+        const Config cfg = SnapshotCfg();
+        if (cfg.samplerBias && o_glSamplerParameterf)
+            o_glSamplerParameterf(sampler, GL_TEXTURE_LOD_BIAS, cfg.bias);
     }
     o_glBindSampler(unit, sampler);
 }
 
 static void APIENTRY Detour_glSamplerParameterf(GLuint sampler, GLenum pname, GLfloat param)
 {
-    if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT && g_cfg.disableAniso) {
+    if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT && SnapshotCfg().disableAniso) {
         param = 1.0f;
         InterlockedIncrement(&g_aniso);
     }
@@ -1037,10 +1128,11 @@ static void APIENTRY Detour_glSamplerParameterf(GLuint sampler, GLenum pname, GL
 
 static void APIENTRY Detour_glSamplerParameteri(GLuint sampler, GLenum pname, GLint param)
 {
-    if (pname == GL_TEXTURE_MIN_FILTER && g_cfg.fpsBoost) {
-        param = g_cfg.nearest ? GL_NEAREST : GL_LINEAR;
+    const Config cfg = SnapshotCfg();
+    if (pname == GL_TEXTURE_MIN_FILTER && cfg.fpsBoost) {
+        param = cfg.nearest ? GL_NEAREST : GL_LINEAR;
         InterlockedIncrement(&g_mip);
-    } else if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT && g_cfg.disableAniso) {
+    } else if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT && cfg.disableAniso) {
         param = 1;
         InterlockedIncrement(&g_aniso);
     }
@@ -1050,14 +1142,14 @@ static void APIENTRY Detour_glSamplerParameteri(GLuint sampler, GLenum pname, GL
 // ---- FPS Boost detours (Settings toggle; passthrough while Off) ----------
 static void APIENTRY Detour_glGenerateMipmap(GLenum target)
 {
-    if (g_cfg.fpsBoost) { InterlockedIncrement(&g_mipSkipped); return; }
+    if (SnapshotCfg().fpsBoost) { InterlockedIncrement(&g_mipSkipped); return; }
     o_glGenerateMipmap(target);
 }
 
 static BOOL WINAPI Detour_wglSwapIntervalEXT(int interval)
 {
     if (!o_wglSwapIntervalEXT) return FALSE;
-    if (g_cfg.fpsBoost) {
+    if (SnapshotCfg().fpsBoost) {
         if (InterlockedExchange(&g_vsyncForcedLogged, 1) == 0)
             Log("fps boost: vsync off (swap interval forced to 0)");
         return o_wglSwapIntervalEXT(0);
@@ -1072,7 +1164,7 @@ static GLsizei ClampSamples(GLsizei samples)
     if (samples > 1) {
         InterlockedIncrement(&g_msaaSeen);
         InterlockedIncrement(&g_msaaSeenTotal);
-        const int cap = g_cfg.msaaMaxSamples;
+        const int cap = SnapshotCfg().msaaMaxSamples;
         if (cap > 0 && samples > cap) {
             InterlockedIncrement(&g_msaaClamped);
             InterlockedIncrement(&g_msaaClampedTotal);
@@ -1122,7 +1214,15 @@ static void* InstallNamed(const char* name, void* target, void* detour, void** o
 
     void* result = nullptr;
     MH_STATUS st = MH_CreateHook(target, detour, orig);
-    if (st == MH_OK || st == MH_ERROR_ALREADY_CREATED) {
+    if (st == MH_ERROR_ALREADY_CREATED) {
+        // Not created by us (ours are caught by the record scan above):
+        // *orig was not written by MinHook here, so chaining through it
+        // would dereference a stale/null trampoline. Refuse cleanly.
+        Log("hook %s: already hooked by another party @ %p; skipping", name, target);
+        LeaveCriticalSection(&g_hookCs);
+        return nullptr;
+    }
+    if (st == MH_OK) {
         st = MH_EnableHook(target);
         if (st == MH_OK || st == MH_ERROR_ENABLED) {
             if (g_recCount < MAX_HOOKS) {
@@ -1198,8 +1298,9 @@ static volatile LONG g_gapBuckets[7] = {0, 0, 0, 0, 0, 0, 0}; // <=16,33,50,100,
 // 800x600 frame) is read with glReadPixels at <=30 Hz into a reused buffer
 // and fed to HitVerifyFeedFrame for new saturated-red / bright-white pixel
 // counting (damage-number hits). Pixel-pack state is saved and restored so
-// the game never observes the sampling. Counters are logged only: no frame
-// files are written and rendering/input are untouched. Off unless measuring.
+// the game never observes the sampling. Counters are logged and head/body
+// pulses gate the analyzer's VGain suggestion; no frame files are written
+// and rendering/input are untouched by the sampling itself. Off unless measuring.
 typedef void (APIENTRY *PFN_tx_glGetIntegerv)(GLenum, GLint*);
 typedef void (APIENTRY *PFN_tx_glPixelStorei)(GLenum, GLint);
 typedef void (APIENTRY *PFN_tx_glReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*);
@@ -1224,6 +1325,15 @@ static unsigned long long s_roiLastUs = 0;
 #endif
 #ifndef GL_PACK_ALIGNMENT
 #define GL_PACK_ALIGNMENT 0x0D05
+#endif
+#ifndef GL_PACK_ROW_LENGTH
+#define GL_PACK_ROW_LENGTH 0x0D03
+#endif
+#ifndef GL_PACK_SKIP_PIXELS
+#define GL_PACK_SKIP_PIXELS 0x0D04
+#endif
+#ifndef GL_PACK_SKIP_ROWS
+#define GL_PACK_SKIP_ROWS 0x0D06
 #endif
 #ifndef GL_PIXEL_PACK_BUFFER
 #define GL_PIXEL_PACK_BUFFER 0x88EC
@@ -1289,17 +1399,30 @@ static void HitVerifyCaptureGL()
     }
 
     // Save pack state -> read back buffer -> restore (game must not see us).
-    GLint packAlign = 4, readBuf = (GLint)GL_BACK, pboBind = 0;
+    // ALL pack parameters are saved: a game-set PACK_ROW_LENGTH/SKIP would
+    // otherwise stride our tightly sized buffer and corrupt the heap.
+    GLint packAlign = 4, packRow = 0, packSkipPix = 0, packSkipRows = 0;
+    GLint readBuf = (GLint)GL_BACK, pboBind = 0;
     tx_glGetIntegerv(GL_PACK_ALIGNMENT, &packAlign);
+    tx_glGetIntegerv(GL_PACK_ROW_LENGTH, &packRow);
+    tx_glGetIntegerv(GL_PACK_SKIP_PIXELS, &packSkipPix);
+    tx_glGetIntegerv(GL_PACK_SKIP_ROWS, &packSkipRows);
     tx_glGetIntegerv(GL_READ_BUFFER, &readBuf);
-    if (tx_glBindBuffer) tx_glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pboBind);
+    tx_glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pboBind);
+    if (pboBind && !tx_glBindBuffer) return; // cannot unbind safely: skip sample
     tx_glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    tx_glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    tx_glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    tx_glPixelStorei(GL_PACK_SKIP_ROWS, 0);
     tx_glReadBuffer(GL_BACK);
     if (tx_glBindBuffer) tx_glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     tx_glReadPixels(rx, ry, roiW, roiH, GL_RGBA, GL_UNSIGNED_BYTE, s_roiBuf);
     if (tx_glBindBuffer && pboBind) tx_glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pboBind);
     tx_glReadBuffer((GLenum)readBuf);
     tx_glPixelStorei(GL_PACK_ALIGNMENT, packAlign);
+    tx_glPixelStorei(GL_PACK_ROW_LENGTH, packRow);
+    tx_glPixelStorei(GL_PACK_SKIP_PIXELS, packSkipPix);
+    tx_glPixelStorei(GL_PACK_SKIP_ROWS, packSkipRows);
 
     HitVerifyFeedFrame(now, s_roiBuf, roiW, roiH);
 }
@@ -1317,13 +1440,29 @@ static BOOL WINAPI Detour_wglSwapBuffers(HDC hdc)
         }
         g_lastSwapTick = now;
     }
-    if (InterlockedExchange(&g_initState, 1) == 0 && o_glDisable) {
-        if (g_cfg.disableFog)       o_glDisable(GL_FOG);
-        if (g_cfg.disableLighting)  o_glDisable(GL_LIGHTING);
-        if (g_cfg.disableDither)    o_glDisable(GL_DITHER);
-        if (g_cfg.disableSmoothing) { o_glDisable(GL_POLYGON_SMOOTH); o_glDisable(GL_LINE_SMOOTH); o_glDisable(GL_POINT_SMOOTH); }
-        if (g_cfg.disableMultisample) o_glDisable(GL_MULTISAMPLE);
-        Log("initial GL state applied");
+    {
+        // Apply default-off caps once PER CONTEXT: a second context would
+        // otherwise silently re-enable GL_DITHER/GL_MULTISAMPLE defaults.
+        HGLRC ctx = o_wglGetCurrentContext ? o_wglGetCurrentContext() : nullptr;
+        bool needInit = false;
+        if (ctx && g_hookCsInit) {
+            EnterCriticalSection(&g_hookCs);
+            bool seen = false;
+            for (int i = 0; i < g_initCtxCount; ++i) if (g_initCtxs[i] == ctx) { seen = true; break; }
+            if (!seen && g_initCtxCount < 64) { g_initCtxs[g_initCtxCount++] = ctx; needInit = true; }
+            LeaveCriticalSection(&g_hookCs);
+        } else {
+            needInit = (InterlockedExchange(&g_initState, 1) == 0);
+        }
+        if (needInit && o_glDisable) {
+            const Config c = SnapshotCfg();
+            if (c.disableFog)       o_glDisable(GL_FOG);
+            if (c.disableLighting)  o_glDisable(GL_LIGHTING);
+            if (c.disableDither)    o_glDisable(GL_DITHER);
+            if (c.disableSmoothing) { o_glDisable(GL_POLYGON_SMOOTH); o_glDisable(GL_LINE_SMOOTH); o_glDisable(GL_POINT_SMOOTH); }
+            if (c.disableMultisample) o_glDisable(GL_MULTISAMPLE);
+            Log("initial GL state applied ctx=%p", (void*)ctx);
+        }
     }
     InterlockedIncrement(&g_swaps);
     HitVerifyCaptureGL(); // Phase 0 diagnostic: no-op unless a drill is running
@@ -1353,13 +1492,15 @@ static volatile LONG g_keyDowns      = 0;
 static volatile LONG g_wmInput       = 0;
 
 static InputFilterState g_ifState;
+static CRITICAL_SECTION g_ifCs;
+static bool g_ifCsInit = false;
 static DWORD g_lastRawTick = 0;
 static bool g_rawDevLogged = false;
 
 // Low-latency mode: raise the calling (host input-processing) thread once.
 static void MaybeBoostInputThread()
 {
-    if (!g_cfg.inLowLatency) return;
+    if (!SnapshotCfg().inLowLatency) return;
     thread_local bool boosted = false;
     if (boosted) return;
     boosted = true;
@@ -1409,20 +1550,25 @@ static UINT WINAPI Detour_GetRawInputData(HRAWINPUT hRawInput, UINT uiCommand,
     if (ax > g_rawMaxAbs) InterlockedExchange(&g_rawMaxAbs, ax);
     if (ay > g_rawMaxAbs) InterlockedExchange(&g_rawMaxAbs, ay);
 
+    const Config sc = SnapshotCfg();
     InputFilterCfg cfg;
-    cfg.enabled    = g_cfg.inEnabled;
-    cfg.deadzone   = g_cfg.inDeadzone;
-    cfg.smooth     = g_cfg.inLowLatency ? 0.0f : g_cfg.inSmooth;
-    cfg.spikeClamp = g_cfg.inSpikeClamp;
-    cfg.gainX      = g_cfg.inHGain;
-    cfg.gainY      = g_cfg.inVGain;
+    cfg.enabled    = sc.inEnabled;
+    cfg.deadzone   = sc.inDeadzone;
+    cfg.smooth     = sc.inLowLatency ? 0.0f : sc.inSmooth;
+    cfg.spikeClamp = sc.inSpikeClamp;
+    cfg.gainX      = sc.inHGain;
+    cfg.gainY      = sc.inVGain;
 
-    DWORD nowTick = GetTickCount();
-    unsigned long dtMs = g_lastRawTick ? (nowTick - g_lastRawTick) : 0;
-    g_lastRawTick = nowTick;
-
-    bool clamped = false, zeroed = false;
-    if (FilterDelta(cfg, g_ifState, dx, dy, &clamped, &zeroed, dtMs)) {
+    bool clamped = false, zeroed = false, changed = false;
+    if (g_ifCsInit) EnterCriticalSection(&g_ifCs);
+    {
+        DWORD nowTick = GetTickCount();
+        unsigned long dtMs = g_lastRawTick ? (nowTick - g_lastRawTick) : 0;
+        g_lastRawTick = nowTick;
+        changed = FilterDelta(cfg, g_ifState, dx, dy, &clamped, &zeroed, dtMs);
+    }
+    if (g_ifCsInit) LeaveCriticalSection(&g_ifCs);
+    if (changed) {
         InterlockedIncrement(&g_rawFiltered);
         if (clamped) InterlockedIncrement(&g_rawClamped);
         if (zeroed)  InterlockedIncrement(&g_rawZeroed);
@@ -1437,6 +1583,9 @@ static BOOL WINAPI Detour_RegisterRawInputDevices(PCRAWINPUTDEVICE pRawInputDevi
 {
     if (!g_rawDevLogged && pRawInputDevices && uiNumDevices) {
         g_rawDevLogged = true;
+        // Bound the log scan by the caller's declared element size.
+        UINT maxDev = cbSize >= sizeof(RAWINPUTDEVICE) ? cbSize / (UINT)sizeof(RAWINPUTDEVICE) : 0;
+        if (uiNumDevices > maxDev) uiNumDevices = maxDev;
         for (UINT i = 0; i < uiNumDevices; ++i) {
             Log("rawinput device[%u]: usagePage=0x%04X usage=0x%04X flags=0x%08X target=%p",
                 i,
@@ -1534,16 +1683,16 @@ static void GuestTrackerScanLine(const char* line, size_t len)
     }
 }
 
-static void GuestTrackerReadRange(HANDLE h, unsigned long long start, unsigned long long end)
+static unsigned long long GuestTrackerReadRange(HANDLE h, unsigned long long start, unsigned long long end)
 {
-    if (end <= start) return;
+    if (end <= start) return 0;
     LARGE_INTEGER off;
     off.QuadPart = (long long)start;
-    if (!SetFilePointerEx(h, off, nullptr, FILE_BEGIN)) return;
+    if (!SetFilePointerEx(h, off, nullptr, FILE_BEGIN)) return 0;
     std::string buf;
     buf.resize((size_t)(end - start));
     DWORD rd = 0;
-    if (!ReadFile(h, &buf[0], (DWORD)(end - start), &rd, nullptr)) return;
+    if (!ReadFile(h, &buf[0], (DWORD)(end - start), &rd, nullptr)) return 0;
     buf.resize(rd);
     std::string all = g_playerLogPartial + buf;
     size_t pos = 0;
@@ -1556,6 +1705,25 @@ static void GuestTrackerReadRange(HANDLE h, unsigned long long start, unsigned l
     g_playerLogPartial = (pos <= all.size()) ? all.substr(pos) : std::string();
     if (g_playerLogPartial.size() > 262144)
         g_playerLogPartial.erase(0, g_playerLogPartial.size() - 131072);
+    return rd; // caller advances its offset by exactly what was consumed
+}
+
+static bool GetProgramDataDirW(wchar_t* out, size_t outChars)
+{
+    // Resolved dynamically: the i686 MinGW headers do not declare
+    // SHGetKnownFolderPath, and FOLDERID_ProgramData needs -luuid there.
+    typedef HRESULT (WINAPI *PFN_SHGetKnownFolderPath)(REFKNOWNFOLDERID, DWORD, HANDLE, PWSTR*);
+    static const GUID kFolderProgramData = {0x62AB5D82, 0x1C39, 0x46AD, {0x8D, 0xA8, 0xB9, 0x8F, 0x6F, 0x39, 0xF1, 0x47}};
+    HMODULE sh32 = GetModuleHandleW(L"shell32.dll");
+    if (!sh32) sh32 = LoadLibraryW(L"shell32.dll");
+    if (!sh32) return false;
+    PFN_SHGetKnownFolderPath pfn = (PFN_SHGetKnownFolderPath)GetProcAddress(sh32, "SHGetKnownFolderPath");
+    if (!pfn) return false;
+    PWSTR p = nullptr;
+    if (FAILED(pfn(kFolderProgramData, 0, nullptr, &p)) || !p) return false;
+    wcscpy_s(out, outChars, p);
+    CoTaskMemFree(p);
+    return true;
 }
 
 static void GuestTrackerResolvePath()
@@ -1567,7 +1735,9 @@ static void GuestTrackerResolvePath()
     *slash = 0;
     wchar_t* dirName = slash;
     while (dirName > exePath && *(dirName - 1) != L'\\') --dirName;
-    swprintf_s(g_playerLogPathW, L"C:\\ProgramData\\%s\\Logs\\Player.log", dirName);
+    wchar_t pd[MAX_PATH * 2] = {};
+    if (!GetProgramDataDirW(pd, _countof(pd))) return;
+    swprintf_s(g_playerLogPathW, L"%s\\%s\\Logs\\Player.log", pd, dirName);
 }
 
 static void PollGuestPackageLog(bool seed = false)
@@ -1584,13 +1754,12 @@ static void PollGuestPackageLog(bool seed = false)
     if (seed || fileSize < g_playerLogOffset) {
         if (fileSize < g_playerLogOffset) g_playerLogPartial.clear();
         unsigned long long start = fileSize > 524288ULL ? fileSize - 524288ULL : 0;
-        GuestTrackerReadRange(h, start, fileSize);
-        g_playerLogOffset = fileSize;
+        unsigned long long consumed = GuestTrackerReadRange(h, start, fileSize);
+        g_playerLogOffset = start + consumed; // short read: never skip unread bytes
     } else if (fileSize > g_playerLogOffset) {
         unsigned long long end = g_playerLogOffset + 262144ULL;
         if (end > fileSize) end = fileSize;
-        GuestTrackerReadRange(h, g_playerLogOffset, end);
-        g_playerLogOffset = end;
+        g_playerLogOffset += GuestTrackerReadRange(h, g_playerLogOffset, end);
     }
     CloseHandle(h);
 }
@@ -1614,14 +1783,34 @@ static bool ResolveEmulatorConfPath(wchar_t* out, size_t outChars)
     WIN32_FIND_DATAW fd = {};
     HANDLE find = FindFirstFileW(pattern, &fd);
     if (find == INVALID_HANDLE_VALUE) return false;
-    bool found = false;
+    wchar_t cands[8][MAX_PATH * 2] = {};
+    int candCount = 0;
     do {
         if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
-        if (swprintf_s(out, outChars, L"%s\\%s", root, fd.cFileName) >= 0) found = true;
-        break; // BlueStacks instance directory normally has exactly one *.CONF
+        if (candCount < 8 && swprintf_s(cands[candCount], L"%s\\%s", root, fd.cFileName) >= 0) ++candCount;
     } while (FindNextFileW(find, &fd));
     FindClose(find);
-    return found;
+    if (!candCount) return false;
+    // Prefer the CONF that actually carries bst.dns_server: enumeration
+    // order is arbitrary and unrelated *.CONF files may coexist.
+    int chosen = 0;
+    for (int i = 0; i < candCount; ++i) {
+        HANDLE h = CreateFileW(cands[i], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        LARGE_INTEGER sz = {};
+        bool has = false;
+        if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= 1024 * 1024) {
+            std::string data((size_t)sz.QuadPart, '\0');
+            DWORD rd = 0;
+            if (ReadFile(h, &data[0], (DWORD)data.size(), &rd, nullptr) && rd == data.size())
+                has = data.find("bst.dns_server") != std::string::npos;
+        }
+        CloseHandle(h);
+        if (has) { chosen = i; break; }
+    }
+    wcscpy_s(out, outChars, cands[chosen]);
+    return true;
 }
 
 static bool ReadEmulatorConf(std::string& data, wchar_t* pathOut, size_t pathChars)
@@ -1652,12 +1841,16 @@ static std::string ReadDnsServerFromConf(const std::string& data)
         size_t p = pos;
         while (p < end && (data[p] == ' ' || data[p] == '\t')) ++p;
         const size_t klen = strlen(key);
-        if (end - p > klen && data.compare(p, klen, key) == 0 && data[p + klen] == '=') {
-            size_t q = p + klen + 1;
+        if (end - p > klen && data.compare(p, klen, key) == 0) {
+            size_t q = p + klen;
             while (q < end && (data[q] == ' ' || data[q] == '\t')) ++q;
-            if (q < end && data[q] == '\"') {
-                size_t e = data.find('\"', q + 1);
-                if (e != std::string::npos && e < end) return data.substr(q + 1, e - q - 1);
+            if (q < end && data[q] == '=') {
+                ++q;
+                while (q < end && (data[q] == ' ' || data[q] == '\t')) ++q;
+                if (q < end && data[q] == '\"') {
+                    size_t e = data.find('\"', q + 1);
+                    if (e != std::string::npos && e < end) return data.substr(q + 1, e - q - 1);
+                }
             }
         }
         pos = end + 1;
@@ -1665,9 +1858,23 @@ static std::string ReadDnsServerFromConf(const std::string& data)
     return std::string();
 }
 
+static bool IsIpv6Literal(const char* ip)
+{
+    if (!ip || !*ip) return false;
+    unsigned char buf[16] = {};
+    return inet_pton(AF_INET6, ip, buf) == 1;
+}
+
+static bool IsValidIpLiteral(const char* ip)
+{
+    if (!ip || !*ip) return false;
+    unsigned char buf[16] = {};
+    return inet_pton(AF_INET, ip, buf) == 1 || IsIpv6Literal(ip);
+}
+
 static bool WriteEmulatorDnsServer(const char* ip)
 {
-    if (!ip || inet_addr(ip) == INADDR_NONE) return false;
+    if (!IsValidIpLiteral(ip)) return false;
     wchar_t path[MAX_PATH * 2] = {};
     std::string data;
     if (!ReadEmulatorConf(data, path, _countof(path))) {
@@ -1688,10 +1895,14 @@ static bool WriteEmulatorDnsServer(const char* ip)
         size_t p = pos;
         while (p < end && (data[p] == ' ' || data[p] == '\t')) ++p;
         size_t klen = strlen(key);
-        if (end - p > klen && data.compare(p, klen, key) == 0 && data[p + klen] == '=') {
-            data.replace(pos, end - pos, std::string(key) + "=\"" + ip + "\"");
-            replaced = true;
-            break;
+        if (end - p > klen && data.compare(p, klen, key) == 0) {
+            size_t q = p + klen;
+            while (q < end && (data[q] == ' ' || data[q] == '\t')) ++q;
+            if (q < end && data[q] == '=') {
+                data.replace(p, end - p, std::string(key) + "=\"" + ip + "\""); // keeps leading indent
+                replaced = true;
+                break;
+            }
         }
         pos = end + 1;
     }
@@ -1727,10 +1938,11 @@ static bool WriteEmulatorDnsServer(const char* ip)
 static bool ProbeDnsResolver(const char* ip, double& medianMs)
 {
     if (!ip || inet_addr(ip) == INADDR_NONE) return false;
+    g_inDnsProbe = true; // own probes: no net-hook counting / TCP_NODELAY attempts
     WSADATA wd = {};
-    if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) return false;
+    if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) { g_inDnsProbe = false; return false; }
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s == INVALID_SOCKET) { WSACleanup(); return false; }
+    if (s == INVALID_SOCKET) { g_inDnsProbe = false; WSACleanup(); return false; }
     DWORD timeout = 450;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout));
@@ -1767,83 +1979,121 @@ static bool ProbeDnsResolver(const char* ip, double& medianMs)
     }
     closesocket(s);
     WSACleanup();
+    g_inDnsProbe = false;
     if (valid < 2) return false;
     if (times[0] > times[1]) { double t = times[0]; times[0] = times[1]; times[1] = t; }
     if (valid == 3 && times[1] > times[2]) { double t = times[1]; times[1] = times[2]; times[2] = t; }
     if (valid == 3 && times[0] > times[1]) { double t = times[0]; times[0] = times[1]; times[1] = t; }
-    medianMs = times[valid / 2];
+    medianMs = (valid == 2) ? (times[0] + times[1]) * 0.5 : times[valid / 2];
     return true;
 }
 
-static void ApplyOrMeasureBestDns()
+// DNS policy (rewritten after field failures: forced 1.1.1.1, dead-resolver
+// lock-in, IPv6 resolver clobbered by IPv4 publics):
+//   1. A WORKING current CONF resolver always wins and is never overwritten
+//      (IPv6 literals are kept outright - never probed, never replaced).
+//   2. The saved resolver is re-validated every launch; it is only written
+//      when the current one is missing/dead AND the saved one answers now.
+//   3. Public resolvers are probed only when both are dead; only a measured
+//      answering resolver is ever persisted/written. If nothing answers we
+//      leave the CONF untouched (BlueStacks' dns_server2=10.0.2.3 NAT
+//      fallback still applies) and retry on a later launch - there is NO
+//      unmeasured permanent fallback anymore.
+static bool ApplyOrMeasureBestDns()
 {
-    if (!g_cfg.netEnabled) return;
-    std::string saved;
-    CfgLock(); saved = g_cfg.bestDns; CfgUnlock();
-    if (!saved.empty()) {
-        bool applied = WriteEmulatorDnsServer(saved.c_str());
-        Log("dns: using saved resolver %s; emulator config applied=%d (no re-measure)", saved.c_str(), (int)applied);
-        return;
-    }
+    if (!SnapshotCfg().netEnabled) return false;
+
+    auto saveBest = [&](const std::string& ip, double ms) {
+        wchar_t wbest[64] = {};
+        MultiByteToWideChar(CP_ACP, 0, ip.c_str(), -1, wbest, (int)_countof(wbest));
+        CfgLock(); g_cfg.bestDns = ip; g_cfg.bestDnsMs = ms; CfgUnlock();
+        IniWriteStringW(L"network", L"BestDns", wbest);
+        IniWriteDoubleW(L"network", L"BestDnsMs", ms);
+    };
 
     wchar_t confPath[MAX_PATH * 2] = {};
     std::string conf;
     const bool confRead = ReadEmulatorConf(conf, confPath, _countof(confPath));
-    std::string current = confRead ? ReadDnsServerFromConf(conf) : std::string();
-    if (!confRead) Log("dns: emulator CONF not readable; will still measure/store a resolver and retry applying on next launch");
-    const char* publicCandidates[] = {"1.1.1.1", "8.8.8.8", "9.9.9.9"};
-    std::string candidates[4]; int count = 0;
-    auto addCandidate = [&](const std::string& ip) {
-        if (ip.empty() || inet_addr(ip.c_str()) == INADDR_NONE) return;
-        for (int i = 0; i < count; ++i) if (candidates[i] == ip) return;
-        if (count < 4) candidates[count++] = ip;
-    };
-    addCandidate(current);
-    for (const char* ip : publicCandidates) addCandidate(ip);
+    const std::string current = confRead ? ReadDnsServerFromConf(conf) : std::string();
+    std::string saved;
+    { CfgLock(); saved = g_cfg.bestDns; CfgUnlock(); }
 
-    std::string best; double bestMs = 1e9;
-    std::string currentOk; double currentMs = 0.0;
-    for (int i = 0; i < count; ++i) {
+    // 1) Working current resolver wins outright.
+    if (!current.empty()) {
+        if (IsIpv6Literal(current.c_str())) {
+            Log("dns: keeping IPv6 emulator resolver %s (never overwritten by IPv4)", current.c_str());
+            if (saved != current) saveBest(current, -1.0);
+            return true;
+        }
         double ms = 0.0;
-        if (ProbeDnsResolver(candidates[i].c_str(), ms)) {
-            Log("dns probe: resolver=%s medianMs=%.2f", candidates[i].c_str(), ms);
-            if (candidates[i] == current) { currentOk = candidates[i]; currentMs = ms; }
-            if (ms < bestMs) { bestMs = ms; best = candidates[i]; }
-        } else Log("dns probe: resolver=%s no valid response", candidates[i].c_str());
+        if (ProbeDnsResolver(current.c_str(), ms)) {
+            Log("dns: keeping working emulator resolver %s (%.2fms)", current.c_str(), ms);
+            if (saved != current) saveBest(current, ms);
+            return true;
+        }
+        Log("dns: emulator resolver %s did not answer; looking for a working replacement", current.c_str());
+    } else if (!confRead) {
+        Log("dns: emulator CONF not readable; validating saved/public resolvers, will retry applying later");
     }
-    // Field lesson: the fastest generic resolver (8.8.8.8) raised in-game ping
-    // to 178ms -- resolver RTT does not predict game-server routing. Never
-    // override a working emulator resolver; only replace a dead one.
-    if (!currentOk.empty()) {
-        if (best != currentOk)
-            Log("dns: keeping working emulator resolver %s (%.2fms) over faster generic probe %s (%.2fms)",
-                currentOk.c_str(), currentMs, best.c_str(), bestMs);
-        best = currentOk;
-        bestMs = currentMs;
+
+    // 2) Saved resolver, only if it answers NOW (or is an IPv6 literal).
+    if (!saved.empty() && saved != current) {
+        if (IsIpv6Literal(saved.c_str())) {
+            bool applied = WriteEmulatorDnsServer(saved.c_str());
+            Log("dns: applying saved IPv6 resolver %s applied=%d", saved.c_str(), (int)applied);
+            return applied;
+        }
+        double ms = 0.0;
+        if (ProbeDnsResolver(saved.c_str(), ms)) {
+            saveBest(saved, ms);
+            bool applied = WriteEmulatorDnsServer(saved.c_str());
+            Log("dns: applying validated saved resolver %s (%.2fms) applied=%d", saved.c_str(), ms, (int)applied);
+            return applied;
+        }
+        Log("dns: saved resolver %s no longer answers; probing alternatives", saved.c_str());
+    }
+
+    // 3) Publics: persist/write ONLY a measured-working resolver.
+    const char* publics[] = {"1.1.1.1", "8.8.8.8", "9.9.9.9"};
+    std::string best;
+    double bestMs = 1e9;
+    for (const char* ip : publics) {
+        if (ip == saved || ip == current) continue; // already probed above (dead)
+        double ms = 0.0;
+        if (ProbeDnsResolver(ip, ms)) {
+            Log("dns probe: resolver=%s medianMs=%.2f", ip, ms);
+            if (ms < bestMs) { bestMs = ms; best = ip; }
+        } else {
+            Log("dns probe: resolver=%s no valid response", ip);
+        }
     }
     if (best.empty()) {
-        // Persist a stable fallback exactly once instead of repeating probes on
-        // every launch. Prefer the emulator's current resolver; if unavailable,
-        // use the user-requested Cloudflare resolver (1.1.1.1).
-        best = (current.empty() || inet_addr(current.c_str()) == INADDR_NONE) ? "1.1.1.1" : current;
-        bestMs = -1.0;
-        Log("dns: no resolver answered; saving fallback=%s (unmeasured)", best.c_str());
+        Log("dns: no resolver answered; leaving emulator CONF unchanged (dns_server2 fallback intact)");
+        return false;
     }
-    wchar_t wbest[32] = {};
-    MultiByteToWideChar(CP_ACP, 0, best.c_str(), -1, wbest, _countof(wbest));
-    CfgLock(); g_cfg.bestDns = best; g_cfg.bestDnsMs = bestMs; CfgUnlock();
-    IniWriteStringW(L"network", L"BestDns", wbest);
-    IniWriteDoubleW(L"network", L"BestDnsMs", bestMs);
+    saveBest(best, bestMs);
     bool applied = WriteEmulatorDnsServer(best.c_str());
-    Log("dns: first-run winner=%s medianMs=%.2f saved=1 emulatorConfigApplied=%d", best.c_str(), bestMs, (int)applied);
+    Log("dns: selected working resolver %s (%.2fms) saved=1 emulatorConfigApplied=%d", best.c_str(), bestMs, (int)applied);
+    return applied;
 }
 
 static void ProcessDnsApplyRequest()
 {
-    if (InterlockedExchange(&g_dnsApplyRequested, 0) != 1) return;
-    bool enabled = false;
-    CfgLock(); enabled = g_cfg.netEnabled; CfgUnlock();
-    if (enabled) ApplyOrMeasureBestDns();
+    if (InterlockedCompareExchange(&g_dnsApplyRequested, 1, 1) != 1) return;
+    if (g_dnsRetryTick && (LONG)(GetTickCount() - g_dnsRetryTick) < 0) return; // backoff window
+    InterlockedExchange(&g_dnsApplyRequested, 0);
+    if (!SnapshotCfg().netEnabled) { g_dnsRetries = 0; g_dnsRetryTick = 0; return; }
+    if (ApplyOrMeasureBestDns()) {
+        g_dnsRetries = 0;
+        g_dnsRetryTick = 0;
+    } else if (g_dnsRetries < 4) {
+        // e.g. emulator CONF still locked at startup: retry a few times
+        // instead of silently dropping the request.
+        ++g_dnsRetries;
+        g_dnsRetryTick = GetTickCount() + 15000;
+        InterlockedExchange(&g_dnsApplyRequested, 1);
+        Log("dns: apply failed; will retry (attempt %ld)", (long)g_dnsRetries);
+    }
 }
 
 static void GuestTrackerInit()
@@ -1875,13 +2125,14 @@ static bool g_posCsInit = false;
 
 static InputFilterCfg MakeInputCfg()
 {
+    const Config sc = SnapshotCfg();
     InputFilterCfg c;
-    c.enabled    = g_cfg.inEnabled;
-    c.deadzone   = g_cfg.inDeadzone;
-    c.smooth     = g_cfg.inLowLatency ? 0.0f : g_cfg.inSmooth;
-    c.spikeClamp = g_cfg.inSpikeClamp;
-    c.gainX      = g_cfg.inHGain;
-    c.gainY      = g_cfg.inVGain;
+    c.enabled    = sc.inEnabled;
+    c.deadzone   = sc.inDeadzone;
+    c.smooth     = sc.inLowLatency ? 0.0f : sc.inSmooth;
+    c.spikeClamp = sc.inSpikeClamp;
+    c.gainX      = sc.inHGain;
+    c.gainY      = sc.inVGain;
     return c;
 }
 
@@ -1920,76 +2171,23 @@ static bool CallerIsQWindows(void* ret)
     return r >= g_qwinBase && r < g_qwinEnd;
 }
 
-// --- WH_GETMESSAGE wrapping (diagnostic) ---
+// --- WH_GETMESSAGE wrapping (observation only; filtering is in subclass) ---
 static HOOKPROC o_origGetMsg = nullptr;
-static int g_wmMouseLog = 0;
 
 static LRESULT CALLBACK WrappedGetMsgProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
-    if (nCode >= 0 && lParam) {
-        MSG* msg = (MSG*)lParam;
-        if (msg->message == WM_MOUSEMOVE) {
-            if (g_wmMouseLog < 30) {
-                int cx = (short)LOWORD(msg->lParam);
-                int cy = (short)HIWORD(msg->lParam);
-                ++g_wmMouseLog;
-                Log("WM_MOUSEMOVE[%d]: pt=(%ld,%ld) client=(%d,%d) hwnd=%p time=%lu wParam=0x%lX",
-                    g_wmMouseLog, msg->pt.x, msg->pt.y, cx, cy, (void*)msg->hwnd,
-                    (unsigned long)msg->time, (unsigned long)msg->wParam);
-            }
-            if (g_cfg.inEnabled && g_cfg.inWmFilter && g_posCsInit) {
-                const long origX = msg->pt.x;
-                const long origY = msg->pt.y;
-                const long ox = origX - (long)(short)LOWORD(msg->lParam);
-                const long oy = origY - (long)(short)HIWORD(msg->lParam);
-                long fx = origX, fy = origY;
-                int r;
-                EnterCriticalSection(&g_wmPosCs);
-                r = FilterPosition(MakeInputCfg(), g_wmPosState, origX, origY, fx, fy,
-                                   GetTickCount(), g_cfg.inCursorSnap, g_cfg.inCursorResyncMs);
-                LeaveCriticalSection(&g_wmPosCs);
-                if (r == PF_FILTERED) InterlockedIncrement(&g_wmFiltered);
-                if (r == PF_SNAPPED)  InterlockedIncrement(&g_wmSnapped);
-                if (fx != origX || fy != origY) {
-                    msg->pt.x = fx;
-                    msg->pt.y = fy;
-                    long ncx = fx - ox;
-                    long ncy = fy - oy;
-                    msg->lParam = MAKELPARAM(LOWORD(ncx), LOWORD(ncy));
-                }
-            }
-        }
-    }
-    return o_origGetMsg(nCode, wParam, lParam);
-}
-
-static const char* HookTypeName(int id)
-{
-    switch (id) {
-        case WH_JOURNALRECORD:   return "WH_JOURNALRECORD";
-        case WH_JOURNALPLAYBACK: return "WH_JOURNALPLAYBACK";
-        case WH_KEYBOARD:        return "WH_KEYBOARD";
-        case WH_GETMESSAGE:      return "WH_GETMESSAGE";
-        case WH_CALLWNDPROC:     return "WH_CALLWNDPROC";
-        case WH_CBT:             return "WH_CBT";
-        case WH_SYSMSGFILTER:    return "WH_SYSMSGFILTER";
-        case WH_MOUSE:           return "WH_MOUSE";
-        case WH_HARDWARE:        return "WH_HARDWARE";
-        case WH_DEBUG:           return "WH_DEBUG";
-        case WH_SHELL:           return "WH_SHELL";
-        case WH_FOREGROUNDIDLE:  return "WH_FOREGROUNDIDLE";
-        case WH_CALLWNDPROCRET:  return "WH_CALLWNDPROCRET";
-        case WH_KEYBOARD_LL:     return "WH_KEYBOARD_LL";
-        case WH_MOUSE_LL:        return "WH_MOUSE_LL";
-        default:                 return "?";
-    }
+    // Observation only. Coordinate filtering happens exactly ONCE, in the
+    // per-window subclass proc: filtering here as well applied the EMA /
+    // deadzone twice to the same queued message. Kept installed because
+    // replacing the host's hook chain entry is what lets the subclass
+    // path coexist with the host's own WH_GETMESSAGE consumer.
+    (void)nCode; (void)wParam;
+    return o_origGetMsg ? o_origGetMsg(nCode, wParam, lParam) : 0;
 }
 
 static HHOOK WINAPI Detour_SetWindowsHookExW(int idHook, HOOKPROC lpfn, HINSTANCE hMod, DWORD dwThreadId)
 {
-    InterlockedIncrement(&g_hookExCalls);
-    Log("SetWindowsHookExW: idHook=%d(%s) lpfn=%p hMod=%p thread=%lu",
-        idHook, HookTypeName(idHook), (void*)lpfn, (void*)hMod, (unsigned long)dwThreadId);
+    InterlockedIncrement(&g_hookExCalls); // counted only; per-install logging removed (production hygiene)
 
     // Only wrap current-thread installs: never substitute into a global
     // (dwThreadId==0) or other-thread hook, where lpfn/hMod mismatch
@@ -2008,7 +2206,8 @@ static BOOL WINAPI Detour_SetCursorPos(int x, int y)
     g_lastWarpTick = (LONG)GetTickCount(); // pointer-lock activity (aiming in game)
     // Pointer-lock warps land here: resync the position filter to the warp
     // target so the next poll measures movement from the new origin.
-    if (g_cfg.inEnabled && g_cfg.inCursorFilter && g_posCsInit) {
+    const Config sc = SnapshotCfg();
+    if (sc.inEnabled && sc.inCursorFilter && g_posCsInit) {
         EnterCriticalSection(&g_cursorPosCs);
         g_cursorPosState.lastRawX = x;
         g_cursorPosState.lastRawY = y;
@@ -2028,22 +2227,34 @@ static BOOL WINAPI Detour_GetCursorPos(LPPOINT pt)
     MaybeBoostInputThread();
     InterlockedIncrement(&g_getCursorCalls);
     BOOL r = o_GetCursorPos(pt);
-    if (r && pt && g_cfg.inEnabled && g_cfg.inCursorFilter && g_posCsInit) {
+    if (r && pt && g_posCsInit) {
         // Only the Qt platform plugin polls the cursor for aim tracking.
+        // Measurement feeds run regardless of the filter toggles (they are
+        // observations of the hand, not of the filter); filtering itself is
+        // a pass-through inside FilterPosition when disabled.
         if (CallerIsQWindows(__builtin_return_address(0))) {
+            const Config sc = SnapshotCfg();
             long fx = pt->x, fy = pt->y;
-            int fr;
+            int fr = PF_PASS;
+            long feedDx = 0, feedDy = 0;
+            bool feedInit = false;
             EnterCriticalSection(&g_cursorPosCs);
-            if (g_lastPollInit)
-                FlickFeed(TxQpcNowUs(), (long)pt->x - g_lastPollX, (long)pt->y - g_lastPollY,
+            if (g_lastPollInit) {
+                feedDx = (long)pt->x - g_lastPollX;
+                feedDy = (long)pt->y - g_lastPollY;
+                feedInit = true;
+            }
+            g_lastPollX = pt->x; g_lastPollY = pt->y; g_lastPollInit = true;
+            if (sc.inCursorFilter)
+                fr = FilterPosition(MakeInputCfg(), g_cursorPosState, (long)pt->x, (long)pt->y,
+                                    fx, fy, GetTickCount(),
+                                    sc.inCursorSnap, sc.inCursorResyncMs);
+            LeaveCriticalSection(&g_cursorPosCs);
+            if (feedInit)
+                FlickFeed(TxQpcNowUs(), feedDx, feedDy,
                           (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0, 1);
             // Phase 0: fire-button state seen while polling the cursor.
             HitVerifyFeedShot(TxQpcNowUs(), (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
-            g_lastPollX = pt->x; g_lastPollY = pt->y; g_lastPollInit = true;
-            fr = FilterPosition(MakeInputCfg(), g_cursorPosState, (long)pt->x, (long)pt->y,
-                                fx, fy, GetTickCount(),
-                                g_cfg.inCursorSnap, g_cfg.inCursorResyncMs);
-            LeaveCriticalSection(&g_cursorPosCs);
             if (fr == PF_FILTERED) {
                 InterlockedIncrement(&g_cursorFiltered);
                 pt->x = fx;
@@ -2068,12 +2279,12 @@ struct SubWin {
     bool init = false;
     PosFilterState pos;
 };
-static SubWin g_sub[64];
+static SubWin g_sub[128];
 static int g_subCount = 0; // active entries (guarded by g_subCs)
 
 static SubWin* FindSubWinLocked(HWND h)
 {
-    for (int i = 0; i < 64; ++i)
+    for (int i = 0; i < 128; ++i)
         if (g_sub[i].h == h && g_sub[i].orig) return &g_sub[i];
     return nullptr;
 }
@@ -2097,26 +2308,28 @@ static LRESULT CALLBACK SubclassProc(HWND h, UINT msg, WPARAM w, LPARAM l)
         int cy = (short)HIWORD(l);
         POINT scr = {cx, cy};
         ClientToScreen(h, &scr);
-        if (g_wmMouseLog < 30) {
-            ++g_wmMouseLog;
-            Log("SUBCLASS WM_MOUSEMOVE[%d]: hwnd=%p client=(%d,%d) screen=(%ld,%ld) wParam=0x%lX",
-                g_wmMouseLog, (void*)h, cx, cy, scr.x, scr.y, (unsigned long)w);
-        }
-        if (g_cfg.inEnabled && g_cfg.inWmFilter && g_subCsInit) {
+        const Config sc = SnapshotCfg();
+        if (sc.inEnabled && sc.inWmFilter && g_subCsInit) {
             long fx = scr.x, fy = scr.y;
             int r = PF_PASS;
+            long feedDx = 0, feedDy = 0;
+            bool feedInit = false;
             EnterCriticalSection(&g_subCs);
             SubWin* sw = FindSubWinLocked(h);
             if (sw) {
-                if (sw->init)
-                    FlickFeed(TxQpcNowUs(), (long)scr.x - sw->lastX, (long)scr.y - sw->lastY,
-                              (w & MK_RBUTTON) != 0, 2);
+                if (sw->init) {
+                    feedDx = (long)scr.x - sw->lastX;
+                    feedDy = (long)scr.y - sw->lastY;
+                    feedInit = true;
+                }
                 sw->lastX = scr.x; sw->lastY = scr.y; sw->init = true;
                 r = FilterPosition(MakeInputCfg(), sw->pos, (long)scr.x, (long)scr.y,
                                    fx, fy, GetTickCount(),
-                                   g_cfg.inCursorSnap, g_cfg.inCursorResyncMs);
+                                   sc.inCursorSnap, sc.inCursorResyncMs);
             }
             LeaveCriticalSection(&g_subCs);
+            if (feedInit)
+                FlickFeed(TxQpcNowUs(), feedDx, feedDy, (w & MK_RBUTTON) != 0, 2);
             if (r == PF_FILTERED) InterlockedIncrement(&g_subFiltered);
             if (r == PF_SNAPPED)  InterlockedIncrement(&g_subSnapped);
             if (fx != scr.x || fy != scr.y) {
@@ -2157,11 +2370,11 @@ static void TrySubclass(HWND h)
     EnterCriticalSection(&g_subCs);
     if (FindSubWinLocked(h)) { LeaveCriticalSection(&g_subCs); return; }
     int freeSlot = -1, active = 0;
-    for (int i = 0; i < 64; ++i) {
+    for (int i = 0; i < 128; ++i) {
         if (g_sub[i].h && g_sub[i].orig) ++active;
         else if (!g_sub[i].h && freeSlot < 0) freeSlot = i;
     }
-    if (active >= 64 || freeSlot < 0) { LeaveCriticalSection(&g_subCs); return; }
+    if (active >= 128 || freeSlot < 0) { LeaveCriticalSection(&g_subCs); return; }
 
     WNDPROC orig = (WNDPROC)SetWindowLongPtr(h, GWLP_WNDPROC, (LONG_PTR)&SubclassProc);
     if (orig) {
@@ -2216,6 +2429,8 @@ static void InstallInputHooks()
     if (!g_posCsInit) {
         InitializeCriticalSection(&g_cursorPosCs);
         InitializeCriticalSection(&g_wmPosCs);
+        InitializeCriticalSection(&g_ifCs);
+        g_ifCsInit = true;
         g_posCsInit = true;
     }
     if (!g_subCsInit) {
@@ -2262,6 +2477,9 @@ typedef int (WSAAPI *PFN_send)(SOCKET, const char*, int, int);
 typedef int (WSAAPI *PFN_WSASend)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
 typedef int (WSAAPI *PFN_setsockopt)(SOCKET, int, int, const char*, int);
 typedef int (WSAAPI *PFN_getsockopt)(SOCKET, int, int, char*, int*);
+typedef int (WSAAPI *PFN_closesocket)(SOCKET);
+typedef int (WSAAPI *PFN_WSAConnectEx)(SOCKET, const struct sockaddr*, int, LPWSABUF, DWORD, LPDWORD, LPWSAOVERLAPPED);
+typedef BOOL (WINAPI *PFN_ConnectEx)(SOCKET, const struct sockaddr*, int, PVOID, DWORD, LPDWORD, LPOVERLAPPED);
 
 static PFN_connect    o_connect    = nullptr;
 static PFN_WSAConnect o_WSAConnect = nullptr;
@@ -2269,37 +2487,92 @@ static PFN_send       o_send       = nullptr;
 static PFN_WSASend    o_WSASend    = nullptr;
 static PFN_setsockopt o_setsockopt = nullptr;
 static PFN_getsockopt o_getsockopt = nullptr;
+static PFN_closesocket o_closesocket = nullptr;
+static PFN_WSAConnectEx o_WSAConnectEx = nullptr;
+static PFN_ConnectEx o_ConnectEx = nullptr;
 static volatile LONG g_nodelayFailLogged = 0;
 
 static volatile LONG g_netConnects = 0;
 static volatile LONG g_netSends    = 0;
 static volatile LONG g_netSmall    = 0;
 static volatile LONG g_netNoDelayApplied = 0;
+static volatile LONG g_netNoDelaySkipped = 0; // non-TCP sockets (counted once per socket)
 
-static void NetApplyNoDelay(SOCKET s)
+// TCP_NODELAY state per socket. Empirically (socktest on this host):
+//   * UDP sockets            -> setsockopt fails 10022 (WSAEINVAL) always
+//   * TCP connect-in-progress -> setsockopt fails 10022 until connect done
+//   * TCP connected/listener -> succeeds
+// BlueStacks carries guest traffic mostly over UDP, so the old "apply on
+// every connect" path failed everywhere (nodelayApplied stayed 0) and only
+// ever logged one misleading failure. Fix: gate on SO_TYPE==SOCK_STREAM,
+// skip non-TCP silently once per socket, and retry pending TCP sockets
+// lazily on first send (by then the connect has completed).
+static std::mutex g_ndMu;
+static std::unordered_set<SOCKET> g_ndDone;
+static std::unordered_map<SOCKET, int> g_ndAttempts;
+
+static void NetTryNoDelay(SOCKET s)
 {
-    if (!g_cfg.netEnabled || !g_cfg.netNoDelay || !o_setsockopt || s == INVALID_SOCKET)
+    const Config nc = SnapshotCfg();
+    if (!nc.netEnabled || !nc.netNoDelay || !o_setsockopt || s == INVALID_SOCKET)
         return;
+    {
+        std::lock_guard<std::mutex> lk(g_ndMu);
+        if (g_ndDone.find(s) != g_ndDone.end()) return;
+    }
+    int type = -1, tlen = (int)sizeof(type);
+    bool typeKnown = o_getsockopt &&
+                     o_getsockopt(s, SOL_SOCKET, SO_TYPE, (char*)&type, &tlen) == 0;
+    if (typeKnown && type != SOCK_STREAM) {
+        std::lock_guard<std::mutex> lk(g_ndMu);
+        if (g_ndDone.insert(s).second)
+            InterlockedIncrement(&g_netNoDelaySkipped);
+        return;
+    }
     int one = 1;
     if (o_setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one)) == 0) {
+        std::lock_guard<std::mutex> lk(g_ndMu);
+        g_ndDone.insert(s);
+        g_ndAttempts.erase(s);
         InterlockedIncrement(&g_netNoDelayApplied);
-    } else if (InterlockedExchange(&g_nodelayFailLogged, 1) == 0) {
-        int err = WSAGetLastError();
-        int type = -1, tlen = (int)sizeof(type);
-        if (o_getsockopt)
-            o_getsockopt(s, 0xFFFF /*SOL_SOCKET*/, 0x1003 /*SO_TYPE*/, (char*)&type, &tlen);
-        Log("nodelay not applied (setsockopt err=%d socketType=%d; 1=stream 2=dgram)", err, type);
+        return;
     }
+    int err = WSAGetLastError();
+    int attempts;
+    {
+        std::lock_guard<std::mutex> lk(g_ndMu);
+        attempts = ++g_ndAttempts[s];
+        if (attempts >= 50) { // give up on this socket rather than retry per send forever
+            g_ndDone.insert(s);
+            g_ndAttempts.erase(s);
+        }
+    }
+    if (InterlockedExchange(&g_nodelayFailLogged, 1) == 0) {
+        Log("nodelay not yet applied (setsockopt err=%d socketType=%d attempts=%d; pending connects retry on send)",
+            err, typeKnown ? type : -1, attempts);
+    }
+}
+
+static int WSAAPI Detour_closesocket(SOCKET s)
+{
+    if (!o_closesocket) { WSASetLastError(WSAEINVAL); return -1; } // never call the hooked entry directly (recursion)
+    int r = o_closesocket(s);
+    {
+        std::lock_guard<std::mutex> lk(g_ndMu);
+        g_ndDone.erase(s);
+        g_ndAttempts.erase(s);
+    }
+    return r;
 }
 
 static int WSAAPI Detour_connect(SOCKET s, const struct sockaddr* name, int namelen)
 {
-    if (!g_cfg.netEnabled) return o_connect(s, name, namelen);
+    if (g_inDnsProbe || !SnapshotCfg().netEnabled) return o_connect(s, name, namelen);
     int r = o_connect(s, name, namelen);
     int err = (r == 0) ? 0 : WSAGetLastError();
     if (r == 0 || err == WSAEWOULDBLOCK) {
         InterlockedIncrement(&g_netConnects);
-        NetApplyNoDelay(s);
+        NetTryNoDelay(s);
     }
     WSASetLastError(err);
     return r;
@@ -2309,12 +2582,12 @@ static int WSAAPI Detour_WSAConnect(SOCKET s, const struct sockaddr* name, int n
                                     LPWSABUF lpCallerData, LPWSABUF lpCalleeData,
                                     LPQOS lpSQOS, LPQOS lpGQOS)
 {
-    if (!g_cfg.netEnabled) return o_WSAConnect(s, name, namelen, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
+    if (g_inDnsProbe || !SnapshotCfg().netEnabled) return o_WSAConnect(s, name, namelen, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
     int r = o_WSAConnect(s, name, namelen, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
     int err = (r == 0) ? 0 : WSAGetLastError();
     if (r == 0 || err == WSAEWOULDBLOCK) {
         InterlockedIncrement(&g_netConnects);
-        NetApplyNoDelay(s);
+        NetTryNoDelay(s);
     }
     WSASetLastError(err);
     return r;
@@ -2322,7 +2595,8 @@ static int WSAAPI Detour_WSAConnect(SOCKET s, const struct sockaddr* name, int n
 
 static int WSAAPI Detour_send(SOCKET s, const char* buf, int len, int flags)
 {
-    if (!g_cfg.netEnabled) return o_send(s, buf, len, flags);
+    if (g_inDnsProbe || !SnapshotCfg().netEnabled) return o_send(s, buf, len, flags);
+    NetTryNoDelay(s); // lazy retry for pending nonblocking connects
     InterlockedIncrement(&g_netSends);
     if (len > 0 && len < 256) InterlockedIncrement(&g_netSmall);
     return o_send(s, buf, len, flags);
@@ -2333,7 +2607,8 @@ static int WSAAPI Detour_WSASend(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCou
                                  LPWSAOVERLAPPED lpOverlapped,
                                  LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine)
 {
-    if (!g_cfg.netEnabled) return o_WSASend(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags, lpOverlapped, lpCompletionRoutine);
+    if (g_inDnsProbe || !SnapshotCfg().netEnabled) return o_WSASend(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags, lpOverlapped, lpCompletionRoutine);
+    NetTryNoDelay(s); // lazy retry for pending nonblocking connects
     InterlockedIncrement(&g_netSends);
     long total = 0;
     if (lpBuffers && dwBufferCount > 0) {
@@ -2342,6 +2617,36 @@ static int WSAAPI Detour_WSASend(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCou
     }
     if (total > 0 && total < 256) InterlockedIncrement(&g_netSmall);
     return o_WSASend(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent, dwFlags, lpOverlapped, lpCompletionRoutine);
+}
+
+static int WSAAPI Detour_WSAConnectEx(SOCKET s, const struct sockaddr* name, int namelen,
+                                      LPWSABUF lpCallerData, DWORD dwSendDataLen,
+                                      LPDWORD lpBytesSent, LPWSAOVERLAPPED lpOverlapped)
+{
+    if (g_inDnsProbe || !SnapshotCfg().netEnabled) return o_WSAConnectEx(s, name, namelen, lpCallerData, dwSendDataLen, lpBytesSent, lpOverlapped);
+    int r = o_WSAConnectEx(s, name, namelen, lpCallerData, dwSendDataLen, lpBytesSent, lpOverlapped);
+    int err = (r == 0) ? 0 : WSAGetLastError();
+    if (r == 0 || err == WSAEWOULDBLOCK) {
+        InterlockedIncrement(&g_netConnects);
+        NetTryNoDelay(s);
+    }
+    WSASetLastError(err);
+    return r;
+}
+
+static BOOL WINAPI Detour_ConnectEx(SOCKET s, const struct sockaddr* name, int namelen,
+                                    PVOID lpSendBuffer, DWORD dwSendDataLen,
+                                    LPDWORD lpBytesSent, LPOVERLAPPED lpOverlapped)
+{
+    if (g_inDnsProbe || !SnapshotCfg().netEnabled) return o_ConnectEx(s, name, namelen, lpSendBuffer, dwSendDataLen, lpBytesSent, lpOverlapped);
+    BOOL r = o_ConnectEx(s, name, namelen, lpSendBuffer, dwSendDataLen, lpBytesSent, lpOverlapped);
+    int err = r ? 0 : WSAGetLastError();
+    if (r || err == WSAEWOULDBLOCK) {
+        InterlockedIncrement(&g_netConnects);
+        NetTryNoDelay(s);
+    }
+    WSASetLastError(err);
+    return r;
 }
 
 static void InstallNetworkHooks()
@@ -2371,11 +2676,26 @@ static void InstallNetworkHooks()
     void* pwc = (void*)GetProcAddress(w, "WSAConnect");
     void* ps  = (void*)GetProcAddress(w, "send");
     void* pws = (void*)GetProcAddress(w, "WSASend");
+    void* pcl = (void*)GetProcAddress(w, "closesocket");
 
     if (pc)  InstallNamed("connect", pc, (void*)&Detour_connect, (void**)&o_connect);
     if (pwc) InstallNamed("WSAConnect", pwc, (void*)&Detour_WSAConnect, (void**)&o_WSAConnect);
     if (ps)  InstallNamed("send", ps, (void*)&Detour_send, (void**)&o_send);
     if (pws) InstallNamed("WSASend", pws, (void*)&Detour_WSASend, (void**)&o_WSASend);
+    if (pcl) InstallNamed("closesocket", pcl, (void*)&Detour_closesocket, (void**)&o_closesocket);
+    void* pwcx = (void*)GetProcAddress(w, "WSAConnectEx");
+    if (pwcx) InstallNamed("WSAConnectEx", pwcx, (void*)&Detour_WSAConnectEx, (void**)&o_WSAConnectEx);
+    // ConnectEx is exported by mswsock.dll, not ws2_32.dll.
+    HMODULE ms = GetModuleHandleA("mswsock.dll");
+    if (!ms) {
+        char sys2[MAX_PATH] = {0};
+        if (GetSystemDirectoryA(sys2, MAX_PATH) && strlen(sys2) + strlen("\\mswsock.dll") < MAX_PATH) {
+            strncat(sys2, "\\mswsock.dll", MAX_PATH - strlen(sys2) - 1);
+            ms = LoadLibraryA(sys2);
+        }
+    }
+    void* pcex = ms ? (void*)GetProcAddress(ms, "ConnectEx") : nullptr;
+    if (pcex) InstallNamed("ConnectEx", pcex, (void*)&Detour_ConnectEx, (void**)&o_ConnectEx);
 
     Log("network hooks: connect=%p WSAConnect=%p send=%p WSASend=%p setsockopt=%p",
         pc, pwc, ps, pws, o_setsockopt);
@@ -2386,8 +2706,15 @@ static void InstallGLHooks(HMODULE gl)
     void* swap = (void*)GetProcAddress(gl, "wglSwapBuffers");
     void* gpa  = (void*)GetProcAddress(gl, "wglGetProcAddress");
     o_glDisable = (PFN_glDisable)GetProcAddress(gl, "glDisable");
+    o_wglGetCurrentContext = (PFN_wglGetCurrentContext)GetProcAddress(gl, "wglGetCurrentContext");
 
-    // export thunks first (glTexParameterf must exist before ApplyBias runs)
+    // wglGetProcAddress + wglSwapBuffers FIRST: every other install takes
+    // time (thread suspension inside MinHook), and functions the host
+    // resolves in that window would bypass the runtime hooks entirely.
+    if (gpa) InstallNamed("wglGetProcAddress", gpa, (void*)&Detour_wglGetProcAddress, (void**)&o_wglGetProcAddress);
+    if (swap) InstallNamed("wglSwapBuffers", swap, (void*)&Detour_wglSwapBuffers, (void**)&o_wglSwapBuffers);
+
+    // then export thunks (glTexParameterf must exist before ApplyBias runs)
     InstallByName("glTexParameterf",        (void*)GetProcAddress(gl, "glTexParameterf"));
     InstallByName("glTexParameteri",        (void*)GetProcAddress(gl, "glTexParameteri"));
     InstallByName("glEnable",               (void*)GetProcAddress(gl, "glEnable"));
@@ -2396,9 +2723,6 @@ static void InstallGLHooks(HMODULE gl)
     InstallByName("glTexImage2DMultisample",          (void*)GetProcAddress(gl, "glTexImage2DMultisample"));
     InstallByName("glGenerateMipmap",                 (void*)GetProcAddress(gl, "glGenerateMipmap"));
     InstallByName("wglSwapIntervalEXT",               (void*)GetProcAddress(gl, "wglSwapIntervalEXT"));
-
-    if (gpa) InstallNamed("wglGetProcAddress", gpa, (void*)&Detour_wglGetProcAddress, (void**)&o_wglGetProcAddress);
-    if (swap) InstallNamed("wglSwapBuffers", swap, (void*)&Detour_wglSwapBuffers, (void**)&o_wglSwapBuffers);
 
     Log("GL hooks installed (bind-free v3): swap=%p gpa=%p tex2d=%p storage=%p comp=%p",
         swap, gpa, o_glTexImage2D, o_glTexStorage2D, o_glCompressedTexImage2D);
@@ -2415,29 +2739,57 @@ static void RotateLogIfOversized()
     LARGE_INTEGER sz = {};
     bool big = GetFileSizeEx(h, &sz) && sz.QuadPart > 1024 * 1024;
     CloseHandle(h); // close BEFORE delete so rotation can succeed
-    if (big) DeleteFileW(wp);
+    if (big) {
+        wchar_t oldPath[MAX_PATH] = {};
+        wcscpy_s(oldPath, wp);
+        wcscat_s(oldPath, L".old");
+        DeleteFileW(oldPath); // previous generation
+        MoveFileW(wp, oldPath); // keep one rotated generation instead of discarding history
+    }
 }
 
 static void ApplyTimerPriority()
 {
-    if (g_cfg.netTimerRes && !g_timerBegun) {
+    if (!g_timerCsInit) return;
+    EnterCriticalSection(&g_timerCs);
+    const Config sc = SnapshotCfg();
+    if (sc.netTimerRes && !g_timerBegun) {
         UINT tr = timeBeginPeriod(1);
-        g_timerBegun = true;
-        Log("timeBeginPeriod(1) -> %u", (unsigned)tr);
-    } else if (!g_cfg.netTimerRes && g_timerBegun) {
+        if (tr == TIMERR_NOERROR) {
+            g_timerBegun = true;
+            Log("timeBeginPeriod(1) -> %u", (unsigned)tr);
+        } else {
+            Log("timeBeginPeriod(1) failed -> %u", (unsigned)tr);
+        }
+    } else if (!sc.netTimerRes && g_timerBegun) {
         timeEndPeriod(1);
         g_timerBegun = false;
         Log("timeEndPeriod(1)");
     }
-    if (g_cfg.netPriorityBoost) {
+    if (sc.netPriorityBoost && !g_prioBoosted) {
+        DWORD prev = GetPriorityClass(GetCurrentProcess());
         BOOL ok = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
-        Log("SetPriorityClass(HIGH) -> %d (err=%lu)", (int)ok, GetLastError());
+        DWORD err = ok ? 0 : GetLastError();
+        if (ok) {
+            g_prevPrioClass = prev;
+            g_prioBoosted = true;
+            Log("SetPriorityClass(HIGH) -> 1 (prev=%lu)", (unsigned long)prev);
+        } else {
+            Log("SetPriorityClass(HIGH) -> 0 (err=%lu)", (unsigned long)err);
+        }
+    } else if (!sc.netPriorityBoost && g_prioBoosted) {
+        DWORD restore = g_prevPrioClass ? g_prevPrioClass : NORMAL_PRIORITY_CLASS;
+        SetPriorityClass(GetCurrentProcess(), restore);
+        g_prioBoosted = false;
+        Log("process priority restored -> %lu", (unsigned long)restore);
     }
+    LeaveCriticalSection(&g_timerCs);
 }
 
 static void CheckIniReload()
 {
     if (!g_iniPathW[0] || g_stopWorker) return;
+    if (InterlockedCompareExchange(&g_iniWriteHold, 0, 0) > 0) return; // GUI batch write in progress
     WIN32_FILE_ATTRIBUTE_DATA fad = {};
     if (!GetFileAttributesExW(g_iniPathW, GetFileExInfoStandard, &fad)) return;
     if (CompareFileTime(&fad.ftLastWriteTime, &g_iniWriteTime) != 0) {
@@ -2459,7 +2811,7 @@ static void WriteSessionJson()
     int n = snprintf(buf, sizeof(buf),
         "{\n"
         "  \"product\": \"Ryvo Tool\",\n"
-        "  \"version\": \"1.0.9\",\n"
+        "  \"version\": \"1.1.10\",\n"
         "  \"developer\": \"tx14\",\n"
         "  \"pid\": %lu,\n"
         "  \"session_seconds\": %.1f,\n"
@@ -2492,6 +2844,16 @@ static void WriteSessionJson()
     CloseHandle(h);
 }
 
+static bool OpenglIsSystem(HMODULE gl)
+{
+    wchar_t path[MAX_PATH * 2] = {};
+    if (!GetModuleFileNameW(gl, path, _countof(path))) return true; // unknown: don't break the GL path
+    wchar_t sys[MAX_PATH * 2] = {};
+    if (!GetSystemDirectoryW(sys, MAX_PATH)) return true;
+    wcscat_s(sys, L"\\opengl32.dll");
+    return _wcsicmp(path, sys) == 0;
+}
+
 static DWORD WINAPI Worker(LPVOID)
 {
     g_sessStartTick = GetTickCount();
@@ -2512,18 +2874,14 @@ static DWORD WINAPI Worker(LPVOID)
 
     GuestTrackerInit();
     GuiStart(); // GUI must work even without OpenGL (DX/Vulkan hosts)
-    if (g_cfg.netEnabled) InterlockedExchange(&g_dnsApplyRequested, 1);
-    if (g_cfg.netEnabled) {
-        // If a saved DNS exists, re-apply it to the emulator CONF at startup
-        // without measuring again. Otherwise this is the one-time first probe.
-        ApplyOrMeasureBestDns();
-    }
+    // DNS apply/probe is DEFERRED until after GL hooks are installed below:
+    // probing first blocked this thread for seconds while the host could
+    // resolve (and cache) unhooked GL entry points.
 
     // Wait for the OpenGL module. Early, tight polling so wglGetProcAddress is
     // hooked before the emulator resolves its GL entry points.
     DWORD lastGuestPollTick = GetTickCount();
     for (int i = 0; i < 6000 && !g_gl; ++i) {
-        ProcessDnsApplyRequest();
         g_gl = GetModuleHandleA("opengl32.dll");
         if (!g_gl) {
             DWORD nowTick = GetTickCount();
@@ -2540,9 +2898,25 @@ static DWORD WINAPI Worker(LPVOID)
         char mod[MAX_PATH] = {0};
         GetModuleFileNameA(g_gl, mod, MAX_PATH);
         Log("opengl32 module: %s", mod);
-        InstallGLHooks(g_gl);
+        if (!OpenglIsSystem(g_gl)) {
+            // ReShade-style sideloaded wrapper: two interceptors on the same
+            // GL API produce resource-leak warnings and pbuffer release
+            // failures in the wrapper's log. Skip our GL hooks (input,
+            // network and GUI remain active) unless the user opted in.
+            if (!SnapshotCfg().allowWrapperGlHooks) {
+                Log("WARNING: non-system opengl32.dll detected (likely a ReShade-style wrapper). "
+                    "Skipping GL hooks to avoid double interception; remove that opengl32.dll from "
+                    "the emulator folder to enable Ryvo graphics, or set [graphics] AllowWrapperGlHooks=1 to force.");
+            } else {
+                Log("WARNING: non-system opengl32.dll detected; AllowWrapperGlHooks=1 - installing GL hooks anyway (double-interception risk accepted).");
+                InstallGLHooks(g_gl);
+            }
+        } else {
+            InstallGLHooks(g_gl);
+        }
     }
 
+    if (SnapshotCfg().netEnabled) InterlockedExchange(&g_dnsApplyRequested, 1); // handled in the loop below
     SubclassAllOwnWindows();   // diagnostic window-proc tap (also periodic below)
     DWORD lastSubclassTick = GetTickCount();
     int iniChunkCounter = 0;
@@ -2557,6 +2931,7 @@ static DWORD WINAPI Worker(LPVOID)
     LONG  govSwaps = 0;
     int   govChunks = 0;
     int   pollChunks = 0;
+    int govBelow = 0, govAbove = 0; // adaptive-governor debounce counters
     for (;;) {
         {
             DWORD remain = (DWORD)g_cfg.statsSec * 1000;
@@ -2585,17 +2960,33 @@ static DWORD WINAPI Worker(LPVOID)
                     LONG dG = swG - govSwaps;
                     govTick = nowG;
                     govSwaps = swG;
-                    if (g_cfg.adaptive && dG > 0 && secsG >= 0.5) {
+                    const Config gc = SnapshotCfg();
+                    if (gc.adaptive && dG > 0 && secsG >= 0.5) {
                         double fpsG = (double)dG / secsG;
                         long offM = InterlockedCompareExchange(&g_adaptOffsetMilli, 0, 0);
-                        if (fpsG < (double)g_cfg.adaptiveMinFps) {
-                            long mx = (long)((g_cfg.adaptiveMaxBias - g_cfg.bias) * 1000.0f);
-                            if (mx < 0) mx = 0;
-                            offM += 500; if (offM > mx) offM = mx;
-                            InterlockedExchange(&g_adaptOffsetMilli, offM);
-                        } else if (fpsG > (double)g_cfg.adaptiveMinFps * 1.8 && offM > 0) {
-                            offM -= 250; if (offM < 0) offM = 0;
-                            InterlockedExchange(&g_adaptOffsetMilli, offM);
+                        long mx = (long)((gc.adaptiveMaxBias - gc.bias) * 1000.0f);
+                        if (mx < 0) mx = 0;
+                        if (offM > mx) { offM = mx; InterlockedExchange(&g_adaptOffsetMilli, offM); } // clamp after live bias edits
+                        // Debounced steps (+0.25): 2 consecutive low readings
+                        // to raise, 3 consecutive high readings to relax, so
+                        // detail level does not flap with transient FPS dips.
+                        if (fpsG < (double)gc.adaptiveMinFps) {
+                            govAbove = 0;
+                            if (++govBelow >= 2) {
+                                govBelow = 0;
+                                offM += 250; if (offM > mx) offM = mx;
+                                InterlockedExchange(&g_adaptOffsetMilli, offM);
+                            }
+                        } else if (fpsG > (double)gc.adaptiveMinFps * 1.8 && offM > 0) {
+                            govBelow = 0;
+                            if (++govAbove >= 3) {
+                                govAbove = 0;
+                                offM -= 250; if (offM < 0) offM = 0;
+                                InterlockedExchange(&g_adaptOffsetMilli, offM);
+                            }
+                        } else {
+                            govBelow = 0;
+                            govAbove = 0;
                         }
                     }
                 }
@@ -2681,14 +3072,16 @@ static DWORD WINAPI Worker(LPVOID)
                 Log("input-diag: hookExCalls=%ld setCursor=%ld getCursor=%ld", (long)swe, (long)scp, (long)gcp);
         }
 
+        LONG frameGapMax = InterlockedExchange(&g_maxFrameGapMs, 0); // always reset, even if net logging off
         if (g_cfg.netLogStats) {
             LONG nconn = InterlockedExchange(&g_netConnects, 0);
             LONG nsends = InterlockedExchange(&g_netSends, 0);
             LONG nsmall = InterlockedExchange(&g_netSmall, 0);
             LONG nnd = InterlockedExchange(&g_netNoDelayApplied, 0);
-            LONG gap = InterlockedExchange(&g_maxFrameGapMs, 0);
-            Log("net: connects=%ld sends=%ld smallSends=%ld nodelayApplied=%ld maxFrameGapMs=%ld",
-                (long)nconn, (long)nsends, (long)nsmall, (long)nnd, (long)gap);
+            LONG nsk = InterlockedExchange(&g_netNoDelaySkipped, 0);
+            LONG gap = frameGapMax;
+            Log("net: connects=%ld sends=%ld smallSends=%ld nodelayApplied=%ld nodelaySkippedNonTcp=%ld maxFrameGapMs=%ld",
+                (long)nconn, (long)nsends, (long)nsmall, (long)nnd, (long)nsk, (long)gap);
         }
 
         RotateLogIfOversized(); // periodic: a long session cannot grow the log without bound
@@ -2720,8 +3113,12 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID)
         g_hookCsInit = true;
         InitializeCriticalSection(&g_cfgCs);
         g_cfgCsInit = true;
+        InitializeCriticalSection(&g_timerCs);
+        g_timerCsInit = true;
+        InitializeCriticalSection(&g_logCs);
+        g_logCsInit = true;
 
-        LogNoFile("===== Ryvo Tool v1.0.9 (by tx14) =====");
+        LogNoFile("===== Ryvo Tool v1.1.10 (by tx14) =====");
         LogNoFile("loaded into pid=%lu", (unsigned long)GetCurrentProcessId());
 
         InitProxy();
@@ -2745,7 +3142,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID)
         GuiStop();
         if (g_subCsInit) {
             EnterCriticalSection(&g_subCs);
-            for (int i = 0; i < 64; ++i) {
+            for (int i = 0; i < 128; ++i) {
                 if (g_sub[i].h && g_sub[i].orig && IsWindow(g_sub[i].h))
                     SetWindowLongPtr(g_sub[i].h, GWLP_WNDPROC, (LONG_PTR)g_sub[i].orig);
                 g_sub[i].orig = nullptr;
@@ -2756,6 +3153,9 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID)
         MH_DisableHook(MH_ALL_HOOKS);
         MH_Uninitialize();
         if (g_timerBegun) { timeEndPeriod(1); g_timerBegun = false; }
+        if (g_timerCsInit) { g_timerCsInit = false; DeleteCriticalSection(&g_timerCs); }
+        if (g_logCsInit) { g_logCsInit = false; DeleteCriticalSection(&g_logCs); }
+        if (g_ifCsInit) { g_ifCsInit = false; DeleteCriticalSection(&g_ifCs); }
         if (g_posCsInit) {
             DeleteCriticalSection(&g_cursorPosCs);
             DeleteCriticalSection(&g_wmPosCs);

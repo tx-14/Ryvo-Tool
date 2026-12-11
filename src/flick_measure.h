@@ -8,9 +8,9 @@
 //   - overshoot: opposite-direction movement after the velocity peak
 //   - undershoot: extra same-direction movement after settling
 // When hit-marker verification ran (hit_verify.h: red = head, yellow =
-// body), the VGain suggestion instead comes from a small rule set over the
-// head/body counts and the measured aim lift (how far upward the hand
-// throws the crosshair, and how often it then corrects back down).
+// body), the head/body pulse counts GATE whether gains are suggested at
+// all in Analyze; the numeric suggestion itself always comes from the
+// endpoint-ratio estimator below, never from the colours/lift directly.
 // The engine never sees the game screen or targets; it measures hand
 // movement statistics only. Suggestions are bounded and require a
 // minimum sample count per axis before they differ from neutral.
@@ -272,7 +272,12 @@ public:
                             rtx += bins[k].dx; rty += bins[k].dy; ++k;
                         }
                         double rproj = rtx * ux + rty * uy;
-                        if (rproj < 0 || sinceEndMs >= 40.0) {
+                        // Same-direction consumption is capped at 60% of the
+                        // main travel: a full-size fast run after a short
+                        // pause is the NEXT intentional flick (rapid drill
+                        // cadence), not an undershoot extension. Genuine
+                        // settle-corrections are partial by nature.
+                        if (rproj < 0 || (sinceEndMs >= 40.0 && rproj <= 0.6 * segPos)) {
                             if (rproj < 0) corr += -rproj; else under += rproj;
                             postSigned = rproj;
                             resume = k;
@@ -527,8 +532,8 @@ public:
     }
 
 private:
-    static double clampd(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
-    static double clampGain(double v) { return clampd(v, 0.7, 1.3); }
+    static double clampd(double v, double lo, double hi) { if (!std::isfinite(v)) return lo; return v < lo ? lo : (v > hi ? hi : v); }
+    static double clampGain(double v) { if (!std::isfinite(v)) return 1.0; return clampd(v, 0.7, 1.3); }
     static const size_t kMaxSamples = 30000;
     mutable std::mutex mu_;
     std::vector<FlickSample> samples_;

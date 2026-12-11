@@ -11,6 +11,8 @@
 #include <shellapi.h>
 #include <algorithm>
 #include <cmath>
+#include <mutex>
+#include <shlobj.h>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -19,8 +21,10 @@
 volatile LONG g_lastFpsTenths = 0;
 // Shared with main.cpp (declared extern in gui.h): polled by the GL swap hook.
 volatile LONG g_measuring = 0;
-// Phase 0 hit-verification counters (diagnostic; see hit_verify.h).
+// Phase 0 hit-verification counters (see hit_verify.h). Fed from GL/input
+// threads, reset/read from the GUI thread: every access takes g_hvMu.
 static HitVerifyState g_hv;
+static std::mutex g_hvMu;
 // Shot/hit-pulse timestamps of the current drill (QPC us, same clock as the
 // flick samples) so Analyze can link shots to flicks and pulses to shots.
 static std::mutex g_hvTimesMu;
@@ -252,8 +256,21 @@ EmuSens ReadEmulatorSens()
     *slash = 0;
     wchar_t* dirName = slash;
     while (dirName > exePath && *(dirName - 1) != L'\\') --dirName;
+    wchar_t pd[MAX_PATH] = {};
+    PWSTR pdPtr = nullptr;
+    {
+        // Dynamic resolve: i686 MinGW headers lack SHGetKnownFolderPath.
+        typedef HRESULT (WINAPI *PFN_SHGetKnownFolderPath)(REFKNOWNFOLDERID, DWORD, HANDLE, PWSTR*);
+        static const GUID kFolderProgramData = {0x62AB5D82, 0x1C39, 0x46AD, {0x8D, 0xA8, 0xB9, 0x8F, 0x6F, 0x39, 0xF1, 0x47}};
+        HMODULE sh32 = GetModuleHandleW(L"shell32.dll");
+        if (!sh32) sh32 = LoadLibraryW(L"shell32.dll");
+        PFN_SHGetKnownFolderPath pfn = sh32 ? (PFN_SHGetKnownFolderPath)GetProcAddress(sh32, "SHGetKnownFolderPath") : nullptr;
+        if (!pfn || FAILED(pfn(kFolderProgramData, 0, nullptr, &pdPtr)) || !pdPtr) return out;
+    }
+    wcscpy_s(pd, pdPtr);
+    CoTaskMemFree(pdPtr);
     wchar_t cfgPath[1024];
-    swprintf_s(cfgPath, L"C:\\ProgramData\\%s\\Engine\\UserData\\InputMapper\\com.dts.freefireth.cfg", dirName);
+    swprintf_s(cfgPath, L"%s\\%s\\Engine\\UserData\\InputMapper\\com.dts.freefireth.cfg", pd, dirName);
     HANDLE h = CreateFileW(cfgPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return out;
     LARGE_INTEGER sz = {};
@@ -322,11 +339,17 @@ void ShowTab(int tab)
 // Phase 0: one-line hit-verification counter summary for XAdyoGraphico.log.
 static void HitVerifySummary(const char* tag)
 {
+    unsigned long long frames, shots, pulses, dedup, redPx, yellowPx, whitePx, head, body;
+    {
+        std::lock_guard<std::mutex> lk(g_hvMu);
+        frames = g_hv.frames; shots = g_hv.shots; pulses = g_hv.pulses; dedup = g_hv.pulsesDedup;
+        redPx = g_hv.redPx; yellowPx = g_hv.yellowPx; whitePx = g_hv.whitePx;
+        head = g_hv.headPulses; body = g_hv.bodyPulses;
+    }
     char b[256];
     snprintf(b, sizeof(b),
              "hitverify[%s]: frames=%llu shots=%llu pulses=%llu dedup=%llu redpx=%llu yellowpx=%llu whitepx=%llu head=%llu body=%llu",
-             tag, g_hv.frames, g_hv.shots, g_hv.pulses, g_hv.pulsesDedup,
-             g_hv.redPx, g_hv.yellowPx, g_hv.whitePx, g_hv.headPulses, g_hv.bodyPulses);
+             tag, frames, shots, pulses, dedup, redPx, yellowPx, whitePx, head, body);
     TxGuiLog(b);
 }
 
@@ -336,7 +359,8 @@ void StartMeasurement()
     g_meas.Clear();
     g_pending.valid = false;
     g_measDone = false;
-    g_hv.Reset(); // Phase 0 counters start clean with each drill
+    { std::lock_guard<std::mutex> lk(g_hvMu); g_hv.Reset(); } // Phase 0 counters start clean with each drill
+    if (g_hwnd) EnableWindow(GetDlgItem(g_hwnd, IDC_MEAS_APPLY), FALSE);
     {
         std::lock_guard<std::mutex> lk(g_hvTimesMu);
         g_shotTimes.clear();
@@ -372,8 +396,11 @@ void FinishMeasurement()
     TxUiGains(curH, curV);
     const bool hvActive = TxUiHitVerifyOn();
     HitColorCounts colors;
-    colors.head = (int)g_hv.headPulses;
-    colors.body = (int)g_hv.bodyPulses;
+    {
+        std::lock_guard<std::mutex> lk(g_hvMu);
+        colors.head = (int)g_hv.headPulses;
+        colors.body = (int)g_hv.bodyPulses;
+    }
     CalibrationSuggestion s = g_meas.Analyze(curH, curV, hvActive ? &colors : nullptr);
     {
         // Full diagnostics go to the log only; the GUI shows values, not tests.
@@ -465,6 +492,7 @@ void FinishMeasurement()
 void CancelMeasurementShow()
 {
     InterlockedExchange(&g_measuring, 0);
+    if (g_hwnd) EnableWindow(GetDlgItem(g_hwnd, IDC_MEAS_APPLY), FALSE);
     HitVerifySummary("cancel");
     if (g_hwnd) {
         ShowWindow(g_hwnd, SW_SHOWNORMAL);
@@ -735,12 +763,14 @@ LRESULT CALLBACK MouseProc(int code, WPARAM wParam, LPARAM lParam)
                 LogHotkeyAttemptSnap("mouse", hk, injected, snap);
                 LogHotkeyRejectSnap("mouse", hk, "foreground", snap);
             } else {
+                s_hotKeyDown = true; // like the keyboard path: watchdog must not re-fire while held
                 RequestToggleGuiEx(true);
                 LogHotkeyAttemptSnap("mouse", hk, injected, snap);
                 return 1; // swallow even when debounced, like the keyboard path
             }
         }
     }
+    if (code == HC_ACTION && wParam == WM_XBUTTONUP) s_hotKeyDown = false;
     return CallNextHookEx(g_mouseHook, code, wParam, lParam);
 }
 
@@ -757,78 +787,8 @@ HWND AddControl(HWND parent, int tab, const wchar_t* cls, const wchar_t* text, D
     return c;
 }
 
-void GlassSetPx(unsigned char* bits, int w, int x, int y, COLORREF rgb, BYTE a)
-{
-    unsigned char* p = bits + ((size_t)y * w + x) * 4;
-    p[0] = (unsigned char)(GetBValue(rgb) * a / 255);
-    p[1] = (unsigned char)(GetGValue(rgb) * a / 255);
-    p[2] = (unsigned char)(GetRValue(rgb) * a / 255);
-    p[3] = a;
-}
-
-bool GlassInsideRounded(int w, int h, int rad, int x, int y)
-{
-    if (x < 0 || y < 0 || x >= w || y >= h) return false;
-    if (rad <= 0) return true;
-    int px = x < rad ? rad : (x > w - 1 - rad ? w - 1 - rad : x);
-    int py = y < rad ? rad : (y > h - 1 - rad ? h - 1 - rad : y);
-    int dx = x - px, dy = y - py;
-    return dx * dx + dy * dy <= rad * rad;
-}
-
-void GlassFillRounded(unsigned char* bits, int W, int ox, int oy, int rw, int rh, int rad,
-                      COLORREF rgb, BYTE a, COLORREF borderRgb, BYTE borderA)
-{
-    for (int y = 0; y < rh; ++y) {
-        for (int x = 0; x < rw; ++x) {
-            if (!GlassInsideRounded(rw, rh, rad, x, y)) continue;
-            bool border = !GlassInsideRounded(rw - 2, rh - 2, rad > 1 ? rad - 1 : 1, x - 1, y - 1);
-            if (border) GlassSetPx(bits, W, ox + x, oy + y, borderRgb, borderA);
-            else GlassSetPx(bits, W, ox + x, oy + y, rgb, a);
-        }
-    }
-}
-
-void GlassFillEllipse(unsigned char* bits, int W, int H, int cx, int cy, int rx, int ry, COLORREF rgb, BYTE a)
-{
-    int x0 = cx - rx < 0 ? 0 : cx - rx, x1 = cx + rx > W - 1 ? W - 1 : cx + rx;
-    int y0 = cy - ry < 0 ? 0 : cy - ry, y1 = cy + ry > H - 1 ? H - 1 : cy + ry;
-    for (int y = y0; y <= y1; ++y) {
-        for (int x = x0; x <= x1; ++x) {
-            double dx = (double)(x - cx) / (double)rx, dy = (double)(y - cy) / (double)ry;
-            double d = dx * dx + dy * dy;
-            if (d < 1.0) {
-                BYTE aa = (BYTE)(a * sqrt(1.0 - d));
-                if (aa) GlassSetPx(bits, W, x, y, rgb, aa);
-            }
-        }
-    }
-}
-
-void GlassShapeOnDC(HDC dc, RECT rc, int radius, COLORREF rgb, BYTE a, COLORREF borderRgb, BYTE borderA)
-{
-    int w = rc.right - rc.left, h = rc.bottom - rc.top;
-    if (w <= 0 || h <= 0) return;
-    HDC mem = CreateCompatibleDC(dc);
-    BITMAPINFO bi = {};
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = w;
-    bi.bmiHeader.biHeight = -h;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!bmp || !bits) { if (bmp) DeleteObject(bmp); DeleteDC(mem); return; }
-    memset(bits, 0, (size_t)w * h * 4);
-    GlassFillRounded((unsigned char*)bits, w, 0, 0, w, h, radius, rgb, a, borderRgb, borderA);
-    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
-    BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    AlphaBlend(dc, rc.left, rc.top, w, h, mem, 0, 0, w, h, bf);
-    SelectObject(mem, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(mem);
-}
+// (Removed: unused GlassFill*/GlassShapeOnDC raster helpers - no callers
+// remained after the layered-window material rewrite; see ApplyGlass.)
 
 int SliderPosFromX(HWND sl, int x)
 {
@@ -1033,14 +993,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         AddControl(hwnd, 3, L"BUTTON", L"x4", BS_OWNERDRAW, IDC_SET_MSAA4, 262, 104, 116, 26, g_fontBtn);
         AddControl(hwnd, 3, L"STATIC", L"Applies to newly created framebuffers. Restart the emulator for full effect.",
                    SS_LEFT, IDC_SET_AA_HINT, 14, 140, 368, 30, g_fontSmall);
-        AddControl(hwnd, 3, L"BUTTON", L"Ping optimization: Off", BS_OWNERDRAW, IDC_SET_PING, 14, 184, 368, 26, g_fontBtn);
-        AddControl(hwnd, 3, L"STATIC", L"TCP_NODELAY + 1ms timer. DNS is checked once; applied next launch.",
+        AddControl(hwnd, 3, L"BUTTON", L"Network latency trim: Off", BS_OWNERDRAW, IDC_SET_PING, 14, 184, 368, 26, g_fontBtn);
+        AddControl(hwnd, 3, L"STATIC", L"TCP_NODELAY (TCP sockets only) + 1ms timer. DNS validated each launch; working resolver kept.",
                    SS_LEFT, IDC_SET_PING_HINT, 14, 216, 368, 28, g_fontSmall);
-        SetWindowTextW(GetDlgItem(hwnd, IDC_SET_PING), TxUiPingOptimizationOn() ? L"Ping optimization: On" : L"Ping optimization: Off");
+        SetWindowTextW(GetDlgItem(hwnd, IDC_SET_PING), TxUiPingOptimizationOn() ? L"Network latency trim: On" : L"Network latency trim: Off");
         AddControl(hwnd, 3, L"BUTTON", L"FPS Boost: Off", BS_OWNERDRAW, IDC_SET_FPS, 14, 248, 368, 24, g_fontBtn);
         SetWindowTextW(GetDlgItem(hwnd, IDC_SET_FPS), TxUiFpsBoostOn() ? L"FPS Boost: On" : L"FPS Boost: Off");
         // About tab
-        AddControl(hwnd, 4, L"STATIC", L"RYVO TOOL v1.0.9", SS_LEFT, IDC_ABOUT1, 14, 78, 368, 18, g_fontHead);
+        AddControl(hwnd, 4, L"STATIC", L"RYVO TOOL v1.1.10", SS_LEFT, IDC_ABOUT1, 14, 78, 368, 18, g_fontHead);
         AddControl(hwnd, 4, L"STATIC", L"Developer: tx14", SS_LEFT, IDC_ABOUT2, 14, 100, 368, 16, g_fontBody);
         AddControl(hwnd, 4, L"STATIC", L"GitHub: tx-14", SS_LEFT | SS_NOTIFY, IDC_ABOUT3, 14, 124, 368, 18, g_fontLink);
         AddControl(hwnd, 4, L"STATIC", L"Discord: link not provided", SS_LEFT, IDC_ABOUT4, 14, 148, 368, 18, g_fontSmall);
@@ -1056,7 +1016,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (logo) ShowWindow(logo, SW_SHOWNA);
         }
         AddControl(hwnd, -1, L"STATIC", L"RYVO TOOL", SS_LEFT, IDC_HDR_TITLE, 46, 6, 170, 20, g_fontHead);
-        AddControl(hwnd, -1, L"STATIC", L"v1.0.9", SS_RIGHT, IDC_HDR_VER, 302, 6, 80, 18, g_fontBody);
+        AddControl(hwnd, -1, L"STATIC", L"v1.1.10", SS_RIGHT, IDC_HDR_VER, 302, 6, 80, 18, g_fontBody);
         AddControl(hwnd, -1, L"BUTTON", L"GitHub", BS_OWNERDRAW, IDC_LINK_GITHUB, 14, 288, 66, 20, g_fontBtn);
         AddControl(hwnd, -1, L"BUTTON", L"Discord", BS_OWNERDRAW, IDC_LINK_DISCORD, 86, 288, 66, 20, g_fontBtn);
         AddControl(hwnd, -1, L"STATIC", L"●", SS_CENTER, IDC_FOOTER_DOT, 156, 292, 10, 14, g_fontSmall);
@@ -1198,7 +1158,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             TxUiSetPingOptimization(on);
             HWND b = GetDlgItem(hwnd, IDC_SET_PING);
             if (b) {
-                SetWindowTextW(b, on ? L"Ping optimization: On" : L"Ping optimization: Off");
+                SetWindowTextW(b, on ? L"Network latency trim: On" : L"Network latency trim: Off");
                 InvalidateRect(b, nullptr, TRUE);
             }
             return 0;
@@ -1213,7 +1173,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             return 0;
         }
-        if (id == IDC_ABOUT3 && HIWORD(wParam) == 1024) { // runtime STN_CLICKED
+        if (id == IDC_ABOUT3 && HIWORD(wParam) == STN_CLICKED) {
             ShellExecuteW(hwnd, L"open", L"https://github.com/tx-14", nullptr, nullptr, SW_SHOWNORMAL);
             return 0;
         }
@@ -1533,6 +1493,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (g_fontLink) { DeleteObject(g_fontLink); g_fontLink = nullptr; }
         if (g_fontBtn) { DeleteObject(g_fontBtn); g_fontBtn = nullptr; }
         if (g_logoBmp) { DeleteObject(g_logoBmp); g_logoBmp = nullptr; }
+        if (g_brushBg) { DeleteObject(g_brushBg); g_brushBg = nullptr; }
+        if (g_brushHeader) { DeleteObject(g_brushHeader); g_brushHeader = nullptr; }
+        if (g_brushPanel) { DeleteObject(g_brushPanel); g_brushPanel = nullptr; }
+        if (g_brushFooter) { DeleteObject(g_brushFooter); g_brushFooter = nullptr; }
+        g_brushNull = nullptr; // stock object: never deleted
         KillTimer(hwnd, IDC_TIMER);
         KillTimer(hwnd, IDC_HK_WATCH);
         if (g_kbdHook) { UnhookWindowsHookEx(g_kbdHook); g_kbdHook = nullptr; }
@@ -1611,13 +1576,34 @@ DWORD WINAPI GuiThread(LPVOID)
     wc.hInstance = g_dllMod;
     wc.hbrBackground = g_brushBg;
     wc.lpszClassName = kClassName;
-    if (!RegisterClassExW(&wc)) { DbgLog("window class register failed"); return 0; }
+    if (!RegisterClassExW(&wc)) {
+        DbgLog("window class register failed");
+        if (g_brushBg) { DeleteObject(g_brushBg); g_brushBg = nullptr; }
+        if (g_brushHeader) { DeleteObject(g_brushHeader); g_brushHeader = nullptr; }
+        if (g_brushPanel) { DeleteObject(g_brushPanel); g_brushPanel = nullptr; }
+        if (g_brushFooter) { DeleteObject(g_brushFooter); g_brushFooter = nullptr; }
+        if (g_fontMemSemi) { RemoveFontMemResourceEx(g_fontMemSemi); g_fontMemSemi = nullptr; }
+        if (g_fontMemReg) { RemoveFontMemResourceEx(g_fontMemReg); g_fontMemReg = nullptr; }
+        if (g_fontMemMed) { RemoveFontMemResourceEx(g_fontMemMed); g_fontMemMed = nullptr; }
+        return 0;
+    }
 
     g_hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, kClassName, L"Ryvo Tool",
                              WS_POPUP,
                              CW_USEDEFAULT, CW_USEDEFAULT, 396, 312,
                              nullptr, nullptr, wc.hInstance, nullptr);
-    if (!g_hwnd) { DbgLog("window create failed"); return 0; }
+    if (!g_hwnd) {
+        DbgLog("window create failed");
+        UnregisterClassW(kClassName, wc.hInstance);
+        if (g_brushBg) { DeleteObject(g_brushBg); g_brushBg = nullptr; }
+        if (g_brushHeader) { DeleteObject(g_brushHeader); g_brushHeader = nullptr; }
+        if (g_brushPanel) { DeleteObject(g_brushPanel); g_brushPanel = nullptr; }
+        if (g_brushFooter) { DeleteObject(g_brushFooter); g_brushFooter = nullptr; }
+        if (g_fontMemSemi) { RemoveFontMemResourceEx(g_fontMemSemi); g_fontMemSemi = nullptr; }
+        if (g_fontMemReg) { RemoveFontMemResourceEx(g_fontMemReg); g_fontMemReg = nullptr; }
+        if (g_fontMemMed) { RemoveFontMemResourceEx(g_fontMemMed); g_fontMemMed = nullptr; }
+        return 0;
+    }
     ApplyGlass(g_hwnd);
     {
         // Block lower-integrity delivery of sender-controlled/pointer messages;
@@ -1639,7 +1625,9 @@ DWORD WINAPI GuiThread(LPVOID)
     }
 
     g_kbdHook = SetWindowsHookExW(WH_KEYBOARD_LL, KbdProc, g_dllMod, 0);
+    if (!g_kbdHook) DbgLog("keyboard LL hook install failed");
     g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, g_dllMod, 0);
+    if (!g_mouseHook) DbgLog("mouse LL hook install failed");
     DbgLog("gui thread ready (hidden)");
 
     MSG msg;
@@ -1648,6 +1636,7 @@ DWORD WINAPI GuiThread(LPVOID)
         DispatchMessageW(&msg);
     }
     if (g_hwnd) { DestroyWindow(g_hwnd); g_hwnd = nullptr; }
+    UnregisterClassW(kClassName, g_dllMod); // allow a later GuiStart in this process
     return 0;
 }
 
@@ -1656,10 +1645,24 @@ DWORD WINAPI GuiThread(LPVOID)
 unsigned long long TxQpcNowUs()
 {
     static LARGE_INTEGER freq = {};
-    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
-    LARGE_INTEGER t = {};
-    QueryPerformanceCounter(&t);
-    return (unsigned long long)((double)t.QuadPart * 1000000.0 / (double)freq.QuadPart);
+    static volatile LONG freqState = 0; // 0=unknown 2=initializing 1=ready -1=unavailable
+    if (InterlockedCompareExchange(&freqState, 0, 0) == 0) {
+        if (InterlockedCompareExchange(&freqState, 2, 0) == 0) {
+            LARGE_INTEGER f = {};
+            if (QueryPerformanceFrequency(&f) && f.QuadPart > 0) {
+                freq = f;
+                InterlockedExchange(&freqState, 1);
+            } else {
+                InterlockedExchange(&freqState, -1);
+            }
+        }
+    }
+    if (InterlockedCompareExchange(&freqState, 1, 1) == 1 && freq.QuadPart > 0) {
+        LARGE_INTEGER t = {};
+        QueryPerformanceCounter(&t);
+        return (unsigned long long)((double)t.QuadPart * 1000000.0 / (double)freq.QuadPart);
+    }
+    return (unsigned long long)(GetTickCount64() * 1000ULL); // fallback while initializing / QPC unavailable
 }
 
 // ---- Phase 0 hit verification (diagnostic: logged, never applied) ---------
@@ -1670,15 +1673,23 @@ void HitVerifyFeedFrame(unsigned long long tUs, const unsigned char* px, int w, 
     if (!InterlockedCompareExchange(&g_measuring, 0, 0)) return;
     int minCount = 20;
     TxUiHitVerifyParams(nullptr, &minCount);
-    int nr = 0, nw = 0;
-    if (g_hv.FeedFrame(tUs, px, w, h, minCount, &nr, &nw)) {
-        {
-            std::lock_guard<std::mutex> lk(g_hvTimesMu);
+    int nr = 0, ny = 0, nw = 0;
+    unsigned long long head = 0, body = 0;
+    bool pulse = false;
+    {
+        std::lock_guard<std::mutex> lk(g_hvMu);
+        pulse = g_hv.FeedFrame(tUs, px, w, h, minCount, &nr, &ny, &nw) != 0;
+        if (pulse) {
+            head = g_hv.headPulses;
+            body = g_hv.bodyPulses;
+            std::lock_guard<std::mutex> lk2(g_hvTimesMu);
             if (g_hitTimes.size() < 256) g_hitTimes.push_back(tUs);
         }
+    }
+    if (pulse) {
         char b[160];
-        snprintf(b, sizeof(b), "hitverify: HIT red=%d yellow=%d head=%llu body=%llu t=%llu",
-                 nr, nw, g_hv.headPulses, g_hv.bodyPulses, tUs);
+        snprintf(b, sizeof(b), "hitverify: HIT red=%d yellow=%d white=%d head=%llu body=%llu t=%llu",
+                 nr, ny, nw, head, body, tUs);
         TxGuiLog(b);
     }
 }
@@ -1686,11 +1697,16 @@ void HitVerifyFeedFrame(unsigned long long tUs, const unsigned char* px, int w, 
 void HitVerifyFeedShot(unsigned long long tUs, bool down)
 {
     if (!InterlockedCompareExchange(&g_measuring, 0, 0)) return;
-    if (g_hv.FeedShot(tUs, down)) {
-        {
-            std::lock_guard<std::mutex> lk(g_hvTimesMu);
+    bool counted = false;
+    {
+        std::lock_guard<std::mutex> lk(g_hvMu);
+        counted = g_hv.FeedShot(tUs, down) != 0;
+        if (counted) {
+            std::lock_guard<std::mutex> lk2(g_hvTimesMu);
             if (g_shotTimes.size() < 256) g_shotTimes.push_back(tUs);
         }
+    }
+    if (counted) {
         char b[96];
         snprintf(b, sizeof(b), "hitverify: SHOT t=%llu", tUs);
         TxGuiLog(b);

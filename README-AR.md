@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/paner-source.png" width="820" alt="Ryvo Tool v1.0.9 banner">
+  <img src="assets/paner-source.png" width="820" alt="Ryvo Tool v1.1.10 banner">
 </p>
 
-# Ryvo Tool — الإصدار 1.0.9
+# Ryvo Tool — الإصدار 1.1.10
 
 تعديل رسوم وإدخال وشبكة لمحاكي BlueStacks (فري فاير)، على شكل ملف `dinput8.dll`.
 المطوّر: **tx14**
@@ -30,10 +30,10 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
 
 | الحزمة | المعمارية | الرسم | ملاحظة |
 |---|---|---|---|
-| `ryvo-tool-v1.0.9-x64-OpenGL-Standard-Bluestacks5.zip` | ‏64-بت | OpenGL | الافتراضية لـBlueStacks 5 ‏(Pie64) |
-| `ryvo-tool-v1.0.9-x86-32bit-OpenGL-Standard.zip` | ‏32-بت | OpenGL | لتطبيقات وBlueStacks ‏32-بت فقط — الخلط بين المعماريات يكسر الإقلاع (`0xc000007b`) |
-| `ryvo-tool-v1.0.9-x64-DirectX-Vulkan-InputNetwork.zip` | ‏64-بت | DirectX/Vulkan | نفس الـDLL: ميزتا الإدخال والشبكة تعملان، وميزات الجرافيك OpenGL فقط |
-| `ryvo-tool-v1.0.9-x64-OpenGL-StrongPC-DiscreteGPU.zip` | ‏64-بت | OpenGL | إعداد جودة-أولًا للأجهزة القوية (نفس DLL) |
+| `ryvo-tool-v1.1.10-x64-OpenGL-Standard-Bluestacks5.zip` | ‏64-بت | OpenGL | الافتراضية لـBlueStacks 5 ‏(Pie64) |
+| `ryvo-tool-v1.1.10-x86-32bit-OpenGL-Standard.zip` | ‏32-بت | OpenGL | لتطبيقات وBlueStacks ‏32-بت فقط — الخلط بين المعماريات يكسر الإقلاع (`0xc000007b`) |
+| `ryvo-tool-v1.1.10-x64-DirectX-Vulkan-InputNetwork.zip` | ‏64-بت | DirectX/Vulkan | نفس الـDLL: ميزتا الإدخال والشبكة تعملان، وميزات الجرافيك OpenGL فقط |
+| `ryvo-tool-v1.1.10-x64-OpenGL-StrongPC-DiscreteGPU.zip` | ‏64-بت | OpenGL | إعداد جودة-أولًا للأجهزة القوية (نفس DLL) |
 
 ## ماذا يفعل؟
 
@@ -52,18 +52,22 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
 - بدون أي منطق هدف أو تعويض ارتداد أو أتمتة إطلاق.
 
 **الشبكة:**
-- ‏`TCP_NODELAY` بعد الاتصال + دقة مؤقّت 1ms. الحزم لا تُعدَّل ولا تُؤخَّر؛ فقط عدّادات في السجل. (سوكتات محرك BlueStacks ترفض الخيار عمليًا — العدّادات تُظهر ذلك بصدق.)
+- ‏`TCP_NODELAY` على سوكتات TCP فقط (تُتخطى UDP عمدًا: الخيار غير صالح عليها ويسبب خطأ 10022؛ وحركة اللعبة غالبًا UDP فلا تتغير بنفسها) + دقة مؤقّت 1ms. الحزم لا تُعدَّل ولا تُؤخَّر؛ فقط عدّادات في السجل (`nodelayApplied` / `nodelaySkippedNonTcp`). الـ DNS يُتحقق منه عند كل إقلاع: المحلّل الحالي العامل يُبقى كما هو (وعنوان IPv6 لا يُستبدل أبدًا)، ولا يُكتب بديل إلا بعد قياس عمله فعليًا — لا يوجد فرض قسري لأي محلّل.
 
 ## الإعدادات (`tx14Graphico.ini`)
 
-أهم المفاتيح: `Bias` ‏(2.25) · ‏`BiasLarge` ‏(2.75) · ‏`LargeTexSize` ‏(1024) · ‏`Adaptive` ‏(1) · ‏`DisableMsaaClamp` ‏(1) · ‏`Smooth` ‏(0.03) · ‏`HGain/VGain` ‏(1.0) · ‏`Enabled` للشبكة (0 محليًا / 1 منشورة). القيم الناقصة أو غير الصالحة (بما فيها `NaN`) ترجع للافتراضيات بأمان، وأي تعديل على الملف يُعاد تحميله فورًا.
+أهم المفاتيح: `Bias` ‏(1.50) · ‏`BiasLarge` ‏(2.00) · ‏`LargeTexSize` ‏(768) · ‏`Adaptive` ‏(0 — اختياري، التفاصيل ثابتة افتراضيًا) · ‏`DisableMsaaClamp` ‏(1) · ‏`Smooth` ‏(0.03) · ‏`HGain/VGain` ‏(1.0) · ‏`Enabled` للشبكة (0 في الـ INI المشحون — فعّله من زر Ping في الواجهة). القيم الناقصة أو غير الصالحة (بما فيها `NaN`) ترجع للافتراضيات بأمان، وأي تعديل على الملف يُعاد تحميله فورًا.
 
 ## البناء
 
 ```
 powershell -ExecutionPolicy Bypass -File build.ps1       (x64)
 powershell -ExecutionPolicy Bypass -File build-x86.ps1   (x86)
+powershell -ExecutionPolicy Bypass -File .\test\build-tests.ps1 -RunPure
+powershell -ExecutionPolicy Bypass -File .\package.ps1   (حزم الإصدار الأربعة)
 ```
+
+سلسلة الأدوات عبر `-ToolchainRoot` أو `$env:RYVO_TOOLCHAIN` (وإلا تُكتشف التخطيطات الشائعة تلقائيًا)، وMinHook ‏(1.3.3) مضمّن في `third_party\minhook`.
 
 ## تنبيه
 

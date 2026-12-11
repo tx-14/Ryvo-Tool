@@ -37,7 +37,7 @@ if ($running) {
 }
 
 if ($Uninstall) {
-    $backups = Get-ChildItem -LiteralPath $EmulatorDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'ryvo_backup_*' -or $_.Name -like 't1haa_backup_*' } | Sort-Object Name -Descending
+    $backups = Get-ChildItem -LiteralPath $EmulatorDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'ryvo_backup_*' -or $_.Name -like 't1haa_backup_*' } | Sort-Object LastWriteTime -Descending
     if ($backups) {
         $latest = $backups[0].FullName
         foreach ($n in @('dinput8.dll', 'tx14Graphico.ini')) {
@@ -56,9 +56,19 @@ if ($Uninstall) {
     } else {
         foreach ($n in @('dinput8.dll', 'tx14Graphico.ini')) {
             $p = Join-Path $EmulatorDir $n
-            if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force; "removed $n" }
+            if (-not (Test-Path -LiteralPath $p)) { continue }
+            $ours = $false
+            try {
+                if ($n -eq 'dinput8.dll') {
+                    $ours = ([System.Diagnostics.FileVersionInfo]::GetVersionInfo($p).CompanyName -eq 'tx14')
+                } else {
+                    $ours = ((Get-Content -LiteralPath $p -TotalCount 5 -ErrorAction Stop) -match 'Ryvo Tool')
+                }
+            } catch { $ours = $false }
+            if ($ours) { Remove-Item -LiteralPath $p -Force; "removed $n" }
+            else { "left $n in place (not recognized as Ryvo Tool; no backup to restore)" }
         }
-        'Uninstall complete: mod files removed (no backup found).'
+        'Uninstall complete: mod files removed where recognized (no backup found).'
     }
     return
 }
@@ -72,7 +82,7 @@ $exeInfo = Get-PeMachine $exe
 $dllInfo = Get-PeMachine $dllSrc
 "HD-Player.exe arch=$($exeInfo.Arch)  package DLL arch=$($dllInfo.Arch)"
 if ($exeInfo.Machine -ne $dllInfo.Machine) {
-    throw "Architecture mismatch: exe is $($exeInfo.Arch) but DLL is $($dllInfo.Arch). Download the matching release zip (x64 -> ryvo-tool-v1.0.9-x64-OpenGL-Standard-Bluestacks5.zip, x86 -> ryvo-tool-v1.0.9-x86-32bit-OpenGL-Standard.zip). Wrong architecture breaks launch with 0xc000007b."
+    throw "Architecture mismatch: exe is $($exeInfo.Arch) but DLL is $($dllInfo.Arch). Download the matching release zip (x64 -> ryvo-tool-v1.1.10-x64-OpenGL-Standard-Bluestacks5.zip, x86 -> ryvo-tool-v1.1.10-x86-32bit-OpenGL-Standard.zip). Wrong architecture breaks launch with 0xc000007b."
 }
 
 $stamp = Get-Date -Format 'yyyyMMddHHmmss'
@@ -83,15 +93,30 @@ foreach ($n in @('dinput8.dll', 'tx14Graphico.ini', 'XAdyoGraphico.ini')) {
     if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination (Join-Path $bk $n) -Force }
 }
 "backup: $bk"
+# Prune older backups: keep the newest 3 so the emulator folder does not accumulate ryvo_backup_* dirs forever.
+Get-ChildItem -LiteralPath $EmulatorDir -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -like 'ryvo_backup_*' -or $_.Name -like 't1haa_backup_*' } |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -Skip 3 |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force; "pruned old backup: $($_.Name)" }
 
 $dllDst = Join-Path $EmulatorDir 'dinput8.dll'
 $iniDst = Join-Path $EmulatorDir 'tx14Graphico.ini'
-Copy-Item -LiteralPath $dllSrc -Destination $dllDst -Force
-if (-not (Test-Path -LiteralPath $iniDst)) {
-    Copy-Item -LiteralPath $iniSrc -Destination $iniDst -Force
-    'installed tx14Graphico.ini (first install)'
-} else {
-    'preserved existing tx14Graphico.ini; package INI was not overwritten'
+try {
+    Copy-Item -LiteralPath $dllSrc -Destination $dllDst -Force
+    if (-not (Test-Path -LiteralPath $iniDst)) {
+        Copy-Item -LiteralPath $iniSrc -Destination $iniDst -Force
+        'installed tx14Graphico.ini (first install)'
+    } else {
+        'preserved existing tx14Graphico.ini; package INI was not overwritten'
+    }
+} catch {
+    foreach ($n in @('dinput8.dll', 'tx14Graphico.ini', 'XAdyoGraphico.ini')) {
+        $b = Join-Path $bk $n; $d = Join-Path $EmulatorDir $n
+        if (Test-Path -LiteralPath $b) { Copy-Item -LiteralPath $b -Destination $d -Force }
+        elseif ($n -ne 'XAdyoGraphico.ini' -and (Test-Path -LiteralPath $d)) { Remove-Item -LiteralPath $d -Force }
+    }
+    throw "Install failed ($($_.Exception.Message)) - backup restored from $bk"
 }
 if (Test-Path -LiteralPath (Join-Path $EmulatorDir 'XAdyoGraphico.ini')) {
     Remove-Item -LiteralPath (Join-Path $EmulatorDir 'XAdyoGraphico.ini') -Force

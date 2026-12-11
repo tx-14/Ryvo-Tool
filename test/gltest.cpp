@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <GL/gl.h>
 #include <cstdio>
+#include <cstring>
 
 extern "C" {
 HGLRC WINAPI wglCreateContext(HDC);
@@ -39,7 +40,7 @@ static float GetBias(GLuint tex)
     return v;
 }
 
-int main()
+int main(int argc, char** argv)
 {
     WNDCLASSA wc = {};
     wc.lpfnWndProc = WndProc;
@@ -69,8 +70,13 @@ int main()
     printf("GL_VERSION : %s\n", glGetString(GL_VERSION));
 
     // Load the rebuilt mod into this process (emulates the game loading it).
-    HMODULE mod = LoadLibraryA("C:\\Users\\Administrator\\Desktop\\dlls\\T1HAA-Graphics-Boost\\dinput8.dll");
-    printf("LoadLibrary(mod) = %p (err %lu)\n", (void*)mod, GetLastError());
+    // Path: argv[1], else ..\dinput8.dll (LoadLibrary relative paths resolve
+    // against the executable's folder, i.e. test\..\ = project root).
+    const char* dllPath = (argc > 1) ? argv[1] : "..\\dinput8.dll";
+    HMODULE mod = LoadLibraryA(dllPath);
+    if (!mod && argc == 1) { dllPath = ".\\dinput8.dll"; mod = LoadLibraryA(dllPath); }
+    printf("LoadLibrary(mod %s) = %p (err %lu)\n", dllPath, (void*)mod, GetLastError());
+    if (!mod) { printf("RESULT: FAIL (could not load mod DLL)\n"); return 1; }
     Sleep(600); // let the worker install its hooks
 
     // --- small texture (UI) must stay sharp (bias 0) -----------------------
@@ -181,6 +187,19 @@ int main()
         }
     }
 
+    // Expected TCP_NODELAY comes from the INI beside the DLL (not "either").
+    int expectedNoDelay = 0;
+    {
+        char iniPath[MAX_PATH] = "";
+        const char* slash = strrchr(dllPath, '\\');
+        if (slash) snprintf(iniPath, sizeof(iniPath), "%.*s\\tx14Graphico.ini", (int)(slash - dllPath), dllPath);
+        else snprintf(iniPath, sizeof(iniPath), "tx14Graphico.ini");
+        int en = GetPrivateProfileIntA("network", "Enabled", 0, iniPath);
+        int nd = GetPrivateProfileIntA("network", "NoDelay", 0, iniPath);
+        expectedNoDelay = (en && nd) ? 1 : 0;
+        printf("ini beside dll: %s Enabled=%d NoDelay=%d -> expect tcp_nodelay=%d\n", iniPath, en, nd, expectedNoDelay);
+    }
+
     // --- state blocking: dither off, fog untouched (INI: DisableFog=0) -----
     glEnable(GL_DITHER);
     glEnable(GL_FOG);
@@ -196,21 +215,21 @@ int main()
         Sleep(15);
     }
 
-    printf("VERIFY: ui_bias=%.2f world_bias=%.2f huge_bias=%.2f (expect 0.00 / 2.60 / 3.00)\n", bSmall, bLarge, bHuge);
+    printf("VERIFY: ui_bias=%.2f world_bias=%.2f huge_bias=%.2f (expect 0.00 / 1.50 / 2.00 shipped defaults)\n", bSmall, bLarge, bHuge);
     printf("VERIFY: aniso=%.1f (expect 1.0)\n", aniso);
     printf("VERIFY: min_filter=0x%04X (expect 0x%04X)\n", (unsigned)minFilter, (unsigned)GL_LINEAR_MIPMAP_NEAREST);
     printf("VERIFY: dither_enabled=%d (expect 0) fog_enabled=%d (expect 1)\n",
            (int)ditherOn, (int)fogOn);
     if (msaaSamples == -2) printf("VERIFY: msaa_samples=SKIP (pointers unavailable)\n");
     else printf("VERIFY: msaa_samples=%d (expect 1 after clamp from 4)\n", msaaSamples);
-    printf("VERIFY: tcp_nodelay=%d (expect 1 when [network] Enabled=1 in INI, 0 when disabled)\n", noDelayVal);
+    printf("VERIFY: tcp_nodelay=%d (expect %d from INI [network] Enabled+NoDelay)\n", noDelayVal, expectedNoDelay);
 
-    bool ok = (bSmall == 0.0f) && (bLarge > 2.5f) && (bLarge < 2.7f) &&
-              (bHuge > 2.9f) && (bHuge < 3.1f) &&
+    bool ok = (bSmall == 0.0f) && (bLarge > 1.4f) && (bLarge < 1.6f) &&
+              (bHuge > 1.9f) && (bHuge < 2.1f) &&
               (aniso == 1.0f) && (minFilter == GL_LINEAR_MIPMAP_NEAREST) &&
               (ditherOn == GL_FALSE) && (fogOn == GL_TRUE) &&
-              (noDelayVal == 0 || noDelayVal == 1) &&
-              (msaaSamples == -2 || msaaSamples == 1);
+              (noDelayVal == expectedNoDelay) &&
+              (msaaSamples == 1);
     printf(ok ? "RESULT: PASS\n" : "RESULT: FAIL\n");
 
     glDeleteTextures(1, &small);

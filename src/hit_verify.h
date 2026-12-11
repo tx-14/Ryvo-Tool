@@ -1,8 +1,9 @@
-// Phase 0 hit verification (diagnostic only): counts shot edges and
-// center-ROI hit pulses so real hit-marker evidence can be compared with the
-// user's manual counts. Pure logic, no Win32/GL dependencies, unit-tested by
-// test/hitverifytest.cpp. Counters are LOGGED only -- they never influence
-// gains, suggestions, or any behavior.
+// Phase 0 hit verification: counts shot edges and center-ROI hit pulses so
+// real hit-marker evidence can be compared with the user's manual counts.
+// Pure logic, no Win32/GL dependencies, unit-tested by
+// test/hitverifytest.cpp. Counters are logged, and the head/body pulse
+// counts additionally GATE the flick analyzer's VGain suggestion (see
+// flick_measure.h Analyze); they never alter rendering or input directly.
 //
 // A "pulse" is a sampled frame where many NEW saturated-red (head marker),
 // yellow/orange (body marker) or bright-white pixels appear compared with
@@ -53,8 +54,9 @@ struct HitVerifyState {
     // a baseline (never a pulse). Returns 1 when this sample opens a NEW
     // deduped pulse; *outRed/*outWhite then carry the new-pixel counts.
     int FeedFrame(unsigned long long tUs, const unsigned char* px, int w, int h,
-                  int minCount, int* outRed, int* outWhite) {
+                  int minCount, int* outRed, int* outYellow, int* outWhite) {
         if (outRed)   *outRed = 0;
+        if (outYellow) *outYellow = 0;
         if (outWhite) *outWhite = 0;
         if (!px || w <= 0 || h <= 0) return 0;
 
@@ -99,13 +101,12 @@ struct HitVerifyState {
         lastPulseUs = tUs;
         ++pulsesDedup;
         // Head/body classification of a NEW marker: red-dominant = head hit,
-        // yellow-dominant = body hit. Markers that are neither (white flash)
-        // stay unclassified and only feed the raw counters.
-        if (newRed > 0 || newYellow > 0) {
-            if (newRed >= newYellow) ++headPulses;
-            else ++bodyPulses;
-        }
+        // yellow-dominant = body hit. White-dominant pulses stay unclassified
+        // and only feed the raw counters.
+        if (newRed > 0 && newRed >= newYellow && newRed >= newWhite) ++headPulses;
+        else if (newYellow > 0 && newYellow > newRed && newYellow >= newWhite) ++bodyPulses;
         if (outRed)   *outRed = newRed;
+        if (outYellow) *outYellow = newYellow;
         if (outWhite) *outWhite = newWhite;
         return 1;
     }

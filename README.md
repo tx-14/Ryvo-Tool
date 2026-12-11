@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/paner-source.png" width="820" alt="Ryvo Tool v1.0.9 banner">
+  <img src="assets/paner-source.png" width="820" alt="Ryvo Tool v1.1.10 banner">
 </p>
 
-# Ryvo Tool v1.0.9
+# Ryvo Tool v1.1.10
 
 Graphics + input + network latency tuning for BlueStacks (Free Fire),
 packaged as a `dinput8.dll` proxy. Developed by **tx14**.
@@ -15,13 +15,13 @@ packaged as a `dinput8.dll` proxy. Developed by **tx14**.
 > cost (higher FPS, less distortion) while stabilizing mouse aim and
 > trimming host-socket latency.
 
-## Features (v1.0.9)
+## Features (v1.1.10)
 
 - **dinput8 proxy** — loads the real `%SystemRoot%\System32\dinput8.dll`
   and forwards all six exports.
 - **Selective LOD bias** (applied once per texture at creation):
-  - `min(w,h) >= LargeTexSize` → `BiasLarge` (default 3.25)
-  - `min(w,h) >= MinTexSize` → `Bias` (default 2.85)
+  - `min(w,h) >= LargeTexSize` → `BiasLarge` (default 2.00)
+  - `min(w,h) >= MinTexSize` → `Bias` (default 1.50)
   - smaller (UI/HUD/fonts/icons) → `UIBias` (default 0 = sharp)
   - hooked entry points: `glTexImage2D`, `glCompressedTexImage2D`,
     `glTexStorage2D` (incl. runtime-resolved via `wglGetProcAddress`).
@@ -37,17 +37,17 @@ packaged as a `dinput8.dll` proxy. Developed by **tx14**.
   touch swipes: spike clamp → deadzone → EMA smoothing, with snap on
   teleports/pointer-lock warps and resync after idle. No aim assist,
   no recoil logic, no target tracking. `Enabled=0` = perfect pass-through.
-- **Network latency trim** — `TCP_NODELAY` attempted on host-process sockets
+- **Network latency trim** (opt-in, shipped disabled via `[network] Enabled=0`) — when enabled, `TCP_NODELAY` attempted on host-process sockets
   after connect (small packets are not held by Nagle) plus 1 ms timer
-  resolution (`timeBeginPeriod(1)`). Counters always log; the log shows how
+  resolution (`timeBeginPeriod(1)`). Counters log while enabled; the log shows how
   many sockets actually accepted `TCP_NODELAY` (BlueStacks' engine sockets
   reject it in testing, so expect `nodelayApplied` to stay 0 there — the
-  feature is a harmless no-op on such sockets). Payloads are never modified
+  feature is a harmless no-op on such sockets; only TCP stream sockets are ever set — UDP sockets are skipped by design (TCP_NODELAY is invalid there, `setsockopt` err 10022) and pending nonblocking TCP connects are retried on first send, so `nodelayApplied` now counts real applications while `nodelaySkippedNonTcp` counts UDP skips. BlueStacks carries game traffic mostly over UDP, so this toggle does not change in-game ping by itself). Payloads are never modified
   or delayed; only connection/send counters are logged. Physical ping to the
   game server cannot go below the route RTT — this removes added
-  jitter/delay only (timer resolution + reduced render/CPU load).
-- **Adaptive bias governor** (`Adaptive=1` in shipped INI) — raises the
-  effective world/large LOD bias in +0.25 steps while fps is below
+  jitter/delay only (timer resolution + reduced render/CPU load). DNS handling validates the emulator CONF's current resolver on every launch and keeps it while it answers (IPv6 literals are never overwritten); only a dead/missing resolver is replaced, and only by a measured-working one — no unmeasured forced fallback is ever persisted, and BlueStacks' `dns_server2` fallback is left untouched.
+- **Adaptive bias governor** (opt-in, shipped off) — raises the
+  effective world/large LOD bias in +0.25 debounced steps while fps is below
   `AdaptiveMinFps` (up to `AdaptiveMaxBias`) and eases it back when fps
   recovers; UI textures are never touched.
 - **Time-weighted smoothing + calibration gains** — EMA weight adapts to
@@ -74,8 +74,8 @@ and features, different tuning in `tx14Graphico.ini`:
 
 | Download | For which device? | Tuning |
 |---|---|---|
-| `ryvo-tool-v1.0.9-x64-OpenGL-Standard-Bluestacks5.zip` (**standard**) | Weak devices: integrated Intel HD/UHD, old entry GPUs (e.g. GT 730 / GeForce 210), ~8 GB RAM | `Bias=2.60`, `BiasLarge=3.00`, MSAA clamped off, aniso clamped to 1x, cheap mips — maximum FPS |
-| `ryvo-tool-v1.0.9-x64-OpenGL-StrongPC-DiscreteGPU.zip` (**strong**) | Powerful devices: modern dedicated GPU (GTX 1650 / RTX / RX 5500 or better), 16 GB+ RAM | `Bias=1.0`, `BiasLarge=1.5`, `MinTexSize=256`, aniso & trilinear kept, MSAA left to the game — near-original quality with the input/network trims |
+| `ryvo-tool-v1.1.10-x64-OpenGL-Standard-Bluestacks5.zip` (**standard**) | Weak devices: integrated Intel HD/UHD, old entry GPUs (e.g. GT 730 / GeForce 210), ~8 GB RAM | `Bias=1.50`, `BiasLarge=2.00`, adaptive governor off (constant detail), MSAA clamped off, aniso clamped to 1x, cheap mips — balanced FPS/quality |
+| `ryvo-tool-v1.1.10-x64-OpenGL-StrongPC-DiscreteGPU.zip` (**strong**) | Powerful devices: modern dedicated GPU (GTX 1650 / RTX / RX 5500 or better), 16 GB+ RAM | `Bias=1.0`, `BiasLarge=1.5`, `MinTexSize=256`, aniso & trilinear kept, MSAA left to the game — near-original quality with the input/network trims |
 
 Both zips contain the same `dinput8.dll` binary; only the bundled
 `tx14Graphico.ini` tuning differs (`variants/strong-pc/tx14Graphico.ini`
@@ -93,10 +93,10 @@ holds the strong preset in this repository).
 
 | Package | Architecture | Renderer | Config | Notes |
 |---|---|---|---|---|
-| `ryvo-tool-v1.0.9-x64-OpenGL-Standard-Bluestacks5.zip` | **64-bit** | OpenGL (AGA/GL) | Standard (`Bias=2.60`, adaptive on) | Default for BlueStacks 5 Pie64 on 64-bit Windows |
-| `ryvo-tool-v1.0.9-x86-32bit-OpenGL-Standard.zip` | **32-bit (x86)** | OpenGL | Standard | For 32-bit apps/BlueStacks 32-bit only — **never** mix architectures (`0xc000007b`) |
-| `ryvo-tool-v1.0.9-x64-DirectX-Vulkan-InputNetwork.zip` | 64-bit | DirectX / Vulkan modes | Standard | Same DLL: input + network features work in every mode; **OpenGL graphics features are inactive** under DX/Vulkan (use OpenGL mode for full effect) |
-| `ryvo-tool-v1.0.9-x64-OpenGL-StrongPC-DiscreteGPU.zip` | 64-bit | OpenGL | **Strong preset** (`Bias=1.0`, MSAA/aniso kept) | Same DLL, quality-first INI for discrete GPUs (≥4 GB VRAM, 16 GB+ RAM) |
+| `ryvo-tool-v1.1.10-x64-OpenGL-Standard-Bluestacks5.zip` | **64-bit** | OpenGL (AGA/GL) | Standard (`Bias=1.50`, adaptive off) | Default for BlueStacks 5 Pie64 on 64-bit Windows |
+| `ryvo-tool-v1.1.10-x86-32bit-OpenGL-Standard.zip` | **32-bit (x86)** | OpenGL | Standard | For 32-bit apps/BlueStacks 32-bit only — **never** mix architectures (`0xc000007b`) |
+| `ryvo-tool-v1.1.10-x64-DirectX-Vulkan-InputNetwork.zip` | 64-bit | DirectX / Vulkan modes | Standard | Same DLL: input + network features work in every mode; **OpenGL graphics features are inactive** under DX/Vulkan (use OpenGL mode for full effect) |
+| `ryvo-tool-v1.1.10-x64-OpenGL-StrongPC-DiscreteGPU.zip` | 64-bit | OpenGL | **Strong preset** (`Bias=1.0`, MSAA/aniso kept) | Same DLL, quality-first INI for discrete GPUs (≥4 GB VRAM, 16 GB+ RAM) |
 
 All packages contain `dinput8.dll` + `tx14Graphico.ini`. The DLL file
 name itself never changes (the proxy must be named `dinput8.dll`).
@@ -106,32 +106,32 @@ name itself never changes (the proxy must be named `dinput8.dll`).
 ### `[graphics]`
 | Key | Default | Meaning |
 |---|---|---|
-| `Bias` | `2.85` | LOD bias for world textures |
-| `BiasLarge` | `3.25` | LOD bias for huge textures (≥ `LargeTexSize`) |
+| `Bias` | `1.50` | LOD bias for world textures |
+| `BiasLarge` | `2.00` | LOD bias for huge textures (≥ `LargeTexSize`) |
 | `LargeTexSize` | `768` | min side for the large tier |
 | `MinTexSize` | `256` | min side for the world tier |
 | `UIBias` | `0.0` | LOD bias for UI textures (0 = sharp) |
 | `DisableMsaaClamp` | `1` | clamp multisample allocations to 1 sample |
-| `Adaptive` | `1` | adaptive bias governor (raise bias when fps is low) |
+| `Adaptive` | `0` | adaptive bias governor, opt-in (raise bias when fps is low; shipped off so detail stays constant) |
 | `AdaptiveMinFps` | `50` | fps threshold for the governor |
-| `AdaptiveMaxBias` | `3.25` | ceiling for world-tier effective bias |
+| `AdaptiveMaxBias` | `2.25` | ceiling for world-tier effective bias |
 | `DisableMultisample` | `1` | block legacy `GL_MULTISAMPLE` |
 | `DisableAniso` | `1` | clamp anisotropic filtering to 1x |
 | `CheapMips` | `1` | trilinear → bilinear mips |
 | `DisableDither` / `DisableSmoothing` | `1` / `1` | state blocks (forced off) |
 | `DisableFog` / `DisableLighting` | `0` / `0` | keep scene depth (1 = block) |
 | `Nearest` | `0` | force `GL_NEAREST` (normally off) |
-| `SamplerBias` | `0` | also bias sampler objects (only if log shows binds) |
-| `StatsSec` | `5` | seconds between stats lines |
+| `SamplerBias` | `1` | also bias sampler objects (shipped enabled; set 0 to disable) |
+| `StatsSec` | `15` | seconds between stats lines |
 
 ### `[input]`
 | Key | Default | Meaning |
 |---|---|---|
 | `Enabled` | `1` | master switch (0 = pass-through) |
-| `Deadzone` | `0` | per-axis deltas ≤ this are zeroed (counts) |
-| `Smooth` | `0.05` | EMA smoothing 0..0.95 (higher = smoother, more lag; forced 0 under LowLatency) |
+| `Deadzone` | `0` | per-axis deltas ≤ this accumulate with residual carry instead of being discarded (counts; held events emit later) |
+| `Smooth` | `0.03` | EMA smoothing 0..0.95 (higher = smoother, more lag; forced 0 under LowLatency) |
 | `HGain` / `VGain` | `1.0` / `1.0` | per-axis calibration gains (1.0 = neutral) |
-| `LowLatency` | `1` | fastest pickup: no smoothing delay, AboveNormal input threads, throttled background scans |
+| `LowLatency` | `0` | fastest pickup: no smoothing delay, AboveNormal input threads, throttled background scans (opt-in) |
 | `SpikeClamp` | `0` | clamp single-event deltas to ±this (0 = off) |
 | `CursorFilter` | `1` | filter `GetCursorPos` polls (qwindows only) |
 | `WmFilter` | `1` | filter `WM_MOUSEMOVE` |
@@ -143,8 +143,8 @@ name itself never changes (the proxy must be named `dinput8.dll`).
 | Key | Default | Meaning |
 |---|---|---|
 | `Enabled` | `0` | install network hooks (NoDelay+counters); timer is controlled by `TimerRes` alone |
-| `NoDelay` | `1` | `TCP_NODELAY` after connect |
-| `TimerRes` | `1` | `timeBeginPeriod(1)` while loaded |
+| `NoDelay` | `0` | `TCP_NODELAY` after connect (shipped off; GUI Ping toggle enables) |
+| `TimerRes` | `0` | `timeBeginPeriod(1)` while loaded (shipped off) |
 | `PriorityBoost` | `0` | also raise process priority to High |
 | `LogStats` | `1` | `net:` counters in the log |
 
@@ -154,18 +154,29 @@ Presets: Balanced (defaults above) · Performance gain (`Bias=3.0`,
 
 ## Build
 
-Uses the portable w64devkit (MinGW) toolchain + MinHook sources under
-`%TEMP%\opencode\toolchain` (adjust paths in `build.ps1` if yours differ):
+Uses a portable w64devkit (MinGW) toolchain. Point the scripts at it with
+`-ToolchainRoot` or `$env:RYVO_TOOLCHAIN` (otherwise common
+`%TEMP%\opencode\toolchain` layouts are auto-detected). MinHook 1.3.3 is
+vendored under `third_party\minhook` (override with `-MinHookRoot` /
+`$env:RYVO_MINHOOK`):
 
 ```
-powershell -ExecutionPolicy Bypass -File build.ps1
+powershell -ExecutionPolicy Bypass -File build.ps1        (x64)
+powershell -ExecutionPolicy Bypass -File build-x86.ps1    (x86)
 ```
 
-Output: `dinput8.dll` (x64, version info 1.0.9.0 embedded).
+Output: `dinput8.dll` (x64, version info 1.1.10.0 embedded);
+`build32\dinput8.dll` for x86.
 
-Tests: `test\inputtest.exe` (filter unit tests) and `test\gltest.exe`
-(WGL harness: selective bias tiers, aniso clamp, mip downgrade, dither/fog
-state, MSAA clamp 4→1, TCP_NODELAY after connect).
+Tests: `test\build-tests.ps1` builds all harnesses (`-RunPure` also runs
+the pure ones). `test\gltest.exe [path-to-dll]` is the WGL harness
+(selective bias tiers, aniso clamp, mip downgrade, dither/fog state,
+MSAA clamp 4→1, TCP_NODELAY vs the INI beside the DLL); default DLL path
+is `..\dinput8.dll` relative to the test executable.
+
+Release zips: build both architectures, then
+`powershell -ExecutionPolicy Bypass -File package.ps1` (verifies embedded
+versions, one Setup template, per-variant substitution).
 
 ## Safety
 

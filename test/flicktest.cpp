@@ -238,6 +238,53 @@ int main()
         CHECK(s.hasDeadzone && s.suggestedDeadzone >= 0 && s.suggestedDeadzone <= 3);
     }
 
+    // 13) left + down directions (only right/up were covered before)
+    {
+        std::vector<FlickSample> v; unsigned long long t = 0;
+        for (int i = 0; i < 12; ++i) t = AppendFlick(v, t, -1, 0, 300, 120, 0, 0, 0, 400);
+        for (int i = 0; i < 12; ++i) t = AppendFlick(v, t, 0, 1, 300, 120, 90, 60, 0, 400);
+        FlickMeasurer meas; FeedInto(meas, v); auto s = meas.Analyze(1.0, 1.0);
+        printf("left/down: left=%d down=%d medV=%.3f suggV=%.3f enough=%d\n",
+               s.left.count, s.down.count, s.medianRatioV, s.suggestedVGain, (int)s.enough);
+        CHECK(s.left.count >= 10);
+        CHECK(s.down.count >= 10);
+        CHECK(s.suggestedVGain >= 0.65 && s.suggestedVGain <= 0.85);
+        CHECK(s.enough);
+    }
+    // 14) sparse stream: no long zero gaps between flicks (gapBefore=0)
+    {
+        std::vector<FlickSample> v; unsigned long long t = 0;
+        for (int i = 0; i < 12; ++i) t = AppendFlick(v, t, 1, 0, 300, 120, 0, 0, 0, 0);
+        FlickMeasurer meas; FeedInto(meas, v); auto s = meas.Analyze(1.0, 1.0);
+        printf("sparse: flicks=%d right=%d suggH=%.3f\n", s.totalFlicks, s.right.count, s.suggestedHGain);
+        CHECK(s.totalFlicks >= 10);
+        CHECK(s.right.count >= 10);
+    }
+    // 15) cursor-poll-only source (source=1) is selected and analyzed
+    {
+        std::vector<FlickSample> v; unsigned long long t = 0;
+        for (int i = 0; i < 12; ++i) t = AppendFlick(v, t, 0, -1, 300, 120, 90, 60, 0, 400);
+        for (auto& smp : v) smp.source = 1;
+        FlickMeasurer meas; FeedInto(meas, v); auto s = meas.Analyze(1.0, 1.0);
+        printf("cursor-source: used=%d up=%d suggV=%.3f enough=%d\n", s.usedSource, s.up.count, s.suggestedVGain, (int)s.enough);
+        CHECK(s.usedSource == 1);
+        CHECK(s.up.count >= 10);
+        CHECK(s.enough);
+    }
+    // 16) NaN current gains never produce NaN suggestions
+    {
+        std::vector<FlickSample> v; unsigned long long t = 0;
+        for (int i = 0; i < 12; ++i) t = AppendFlick(v, t, 1, 0, 300, 120, 0, 0, 0, 400);
+        FlickMeasurer meas; FeedInto(meas, v);
+        auto s = meas.Analyze(std::nan(""), std::nan(""));
+        printf("nan gains: suggH=%.3f suggV=%.3f finite=%d/%d\n",
+               s.suggestedHGain, s.suggestedVGain,
+               (int)std::isfinite(s.suggestedHGain), (int)std::isfinite(s.suggestedVGain));
+        CHECK(std::isfinite(s.suggestedHGain));
+        CHECK(std::isfinite(s.suggestedVGain));
+        CHECK(s.suggestedHGain == 1.0 && s.suggestedVGain == 1.0); // NaN current -> neutral, not a bound
+    }
+
     if (g_fail == 0) printf("RESULT: PASS\n"); else printf("RESULT: FAIL (%d)\n", g_fail);
     return g_fail ? 2 : 0;
 }

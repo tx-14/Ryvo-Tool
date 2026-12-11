@@ -1,10 +1,10 @@
-Ryvo Tool v1.0.9 - 32-BIT (x86) BUILD
+Ryvo Tool v1.1.10 - 32-BIT (x86) BUILD
 =================================================
 Developer : tx14
 GitHub    : https://github.com/tx-14
 Discord   : https://discord.gg/gXu2uyXFx
 
-THIS PACKAGE: ryvo-tool-v1.0.9-x86-32bit-OpenGL-Standard.zip
+THIS PACKAGE: ryvo-tool-v1.1.10-x86-32bit-OpenGL-Standard.zip
 Contains a genuine 32-bit (x86) dinput8.dll - same features as the x64 build.
 
 USE ONLY WITH:
@@ -14,7 +14,7 @@ USE ONLY WITH:
 WARNING - WRONG ARCHITECTURE BREAKS LAUNCH:
   * NEVER place the x64 dinput8.dll next to a 32-bit .exe.
   * NEVER place this x86 dinput8.dll next to a 64-bit .exe
-    (your main BlueStacks 5 Pie64 is 64-bit - use ryvo-tool-v1.0.9-x64-OpenGL-Standard-Bluestacks5.zip there).
+    (your main BlueStacks 5 Pie64 is 64-bit - use ryvo-tool-v1.1.10-x64-OpenGL-Standard-Bluestacks5.zip there).
   Wrong architecture => the app fails to start with error 0xc000007b.
   If that happens, close the app and remove/replace the DLL with the
   correct architecture build.
@@ -22,5 +22,5 @@ WARNING - WRONG ARCHITECTURE BREAKS LAUNCH:
 Install: copy dinput8.dll + tx14Graphico.ini next to the 32-bit .exe,
 then start the app. Log: XAdyoGraphico.log next to the DLL.
 
-Verified: PE32 (i386) binary, version info 1.0.9.0, 32-bit WGL test
+Verified: PE32 (i386) binary, version info 1.1.10.0, 32-bit WGL test
 (bias tiers, MSAA clamp 4->1, TCP_NODELAY) PASS on WOW64.

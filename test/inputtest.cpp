@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <limits>
 #include "../src/input_filter.h"
 
 static int g_fail = 0;
@@ -45,7 +46,10 @@ int main()
         CHECK(dx == 0 && dy == 5);
         long dx2 = -3, dy2 = -1;
         CHECK(FilterDelta(c, s, dx2, dy2));
-        CHECK(dx2 == -3 && dy2 == 0);
+        // Carry semantics: previous +1 residual in resX cancels part of -3
+        // (res=-2, |res|<=deadzone2 -> suppressed this event, emitted later
+        // if same-direction movement continues). dy: -1 suppressed as before.
+        CHECK(dx2 == 0 && dy2 == 0);
         long dx3 = 2, dy3 = 0;      // |2| <= 2 -> zeroed
         CHECK(FilterDelta(c, s, dx3, dy3));   // dx3 changes 2->0
         CHECK(dx3 == 0);
@@ -161,6 +165,61 @@ int main()
         printf("dt test: legacy=%ld dt100=%ld\n", a1, a2);
         CHECK(a1 == 50);
         CHECK(a2 >= 90);
+    }
+
+    // 12) smooth is clamped to the 0.95 contract cap; NaN smooth is ignored
+    {
+        InputFilterCfg c; c.enabled = true; c.smooth = 1.5f;
+        InputFilterState s;
+        long dx = 100, dy = 0;
+        FilterDelta(c, s, dx, dy);
+        CHECK(dx == 5); // a=0.95: out = 0.05*100
+        FilterDelta(c, s, dx = 100, dy);
+        CHECK(dx == 10); // fx=.95*5+.05*100=9.75 -> 10 (not frozen, not exploded)
+
+        InputFilterCfg cn; cn.enabled = true; cn.smooth = std::numeric_limits<float>::quiet_NaN();
+        InputFilterState sn;
+        long nx = 37, ny = -11;
+        CHECK(!FilterDelta(cn, sn, nx, ny));
+        CHECK(nx == 37 && ny == -11);
+    }
+
+    // 13) cumulative position drift (deadzone-eaten +1 steps) eventually snaps
+    {
+        InputFilterCfg c; c.enabled = true; c.deadzone = 2; c.smooth = 0.0f;
+        PosFilterState st;
+        long x = 0, y = 0;
+        FilterPosition(c, st, 500, 300, x, y, 0, 400, 0);
+        int r = PF_PASS;
+        for (int i = 1; i <= 500; ++i)
+            r = FilterPosition(c, st, 500 + i, 300, x, y, (unsigned long)(i * 10), 400, 0);
+        CHECK(r == PF_FILTERED || r == PF_PASS);
+        CHECK(x == 998); // deadzone carry: emitted in bursts of 3, lag bounded to 2 (was: snapped at 901)
+    }
+
+    // 14) deadzone carry: steady micro-creep is LOSSLESS, alternating jitter cancels
+    {
+        InputFilterCfg c; c.enabled = true; c.deadzone = 1; c.smooth = 0.0f;
+        InputFilterState s;
+        long sum = 0, zeroedCount = 0;
+        for (int i = 0; i < 100; ++i) {
+            long dx = 1, dy = 0; bool z = false;
+            FilterDelta(c, s, dx, dy, nullptr, &z);
+            sum += dx;
+            if (z) ++zeroedCount;
+        }
+        printf("deadzone-carry steady +1 x100 dz=1 -> sum=%ld zeroedEvents=%ld\n", sum, zeroedCount);
+        CHECK(sum == 100); // old hard-zero deadzone returned sum==0 (sticky slow aim)
+
+        InputFilterState s2;
+        long sum2 = 0;
+        for (int i = 0; i < 200; ++i) {
+            long dx = (i % 2 == 0) ? 1 : -1, dy = 0;
+            FilterDelta(c, s2, dx, dy);
+            sum2 += dx;
+        }
+        printf("deadzone-carry alternating +/-1 x200 -> sum=%ld\n", sum2);
+        CHECK(std::abs(sum2) <= 1); // jitter still suppressed
     }
 
     if (g_fail == 0) printf("RESULT: PASS\n"); else printf("RESULT: FAIL (%d)\n", g_fail);

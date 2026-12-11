@@ -30,6 +30,8 @@ struct InputFilterCfg {
 struct InputFilterState {
     float fx = 0.0f;           // internal EMA state (x)
     float fy = 0.0f;           // internal EMA state (y)
+    float resX = 0.0f;         // sub-deadzone residual accumulator (x)
+    float resY = 0.0f;         // sub-deadzone residual accumulator (y)
 };
 
 inline long IF_Round(float v)
@@ -45,7 +47,7 @@ inline bool FilterDelta(const InputFilterCfg& cfg, InputFilterState& st,
 {
     if (clamped) *clamped = false;
     if (zeroed)  *zeroed  = false;
-    if (!cfg.enabled) return false;
+    if (!cfg.enabled) { st.resX = 0.0f; st.resY = 0.0f; return false; }
 
     const long ox = dx;
     const long oy = dy;
@@ -66,16 +68,38 @@ inline bool FilterDelta(const InputFilterCfg& cfg, InputFilterState& st,
         if (dy < -cfg.spikeClamp) { dy = -cfg.spikeClamp; if (clamped) *clamped = true; }
     }
 
-    // 2) deadzone (jitter removal)
+    // 2) deadzone with residual carry (lossless slow motion).
+    //    Sub-threshold movement ACCUMULATES instead of being discarded:
+    //    a steady +1/event creep still adds up (emitted in bursts once the
+    //    accumulator exceeds the deadzone), while alternating +/-1 jitter
+    //    cancels inside the accumulator and stays suppressed. The old
+    //    hard-zero discarded ~1/3 of all raw events (every +/-1 count) and
+    //    made slow aim feel sticky/dead. A residual from an isolated
+    //    micro-tap flushes into the next same-direction movement.
     if (cfg.deadzone > 0) {
-        if (std::abs(dx) <= cfg.deadzone) { dx = 0; if (zeroed) *zeroed = true; }
-        if (std::abs(dy) <= cfg.deadzone) { dy = 0; if (zeroed) *zeroed = true; }
+        st.resX += (float)dx;
+        st.resY += (float)dy;
+        if (std::fabs(st.resX) <= (float)cfg.deadzone) {
+            if (dx != 0 && zeroed) *zeroed = true;
+            dx = 0;
+        } else {
+            dx = IF_Round(st.resX);
+            st.resX = 0.0f;
+        }
+        if (std::fabs(st.resY) <= (float)cfg.deadzone) {
+            if (dy != 0 && zeroed) *zeroed = true;
+            dy = 0;
+        } else {
+            dy = IF_Round(st.resY);
+            st.resY = 0.0f;
+        }
     }
 
     // 3) exponential smoothing (EMA); steady motion preserved, brief lag.
     //    dtMs>0 makes it time-weighted: a_eff = a^(dt/16.6667ms).
-    if (cfg.smooth > 0.0f) {
+    if (cfg.smooth > 0.0f && std::isfinite(cfg.smooth)) {
         float a = cfg.smooth;
+        if (a > 0.95f) a = 0.95f; // contract cap: a>=1 freezes/unstabilizes the EMA
         if (dtMs > 0 && a > 0.0f && a < 1.0f)
             a = (float)std::pow((double)a, (double)dtMs / 16.6667);
         st.fx = a * st.fx + (1.0f - a) * (float)dx;
@@ -129,7 +153,7 @@ inline int FilterPosition(const InputFilterCfg& cfg, PosFilterState& st,
         st.lastRawX = rawX; st.lastRawY = rawY;
         st.lastRepX = rawX; st.lastRepY = rawY;
         st.init = true; st.lastTickMs = nowMs;
-        st.ema.fx = 0.0f; st.ema.fy = 0.0f;
+        st.ema.fx = 0.0f; st.ema.fy = 0.0f; st.ema.resX = 0.0f; st.ema.resY = 0.0f;
         return PF_PASS;
     }
 
@@ -152,8 +176,24 @@ inline int FilterPosition(const InputFilterCfg& cfg, PosFilterState& st,
         st.lastRawX = rawX; st.lastRawY = rawY;
         st.lastRepX = rawX; st.lastRepY = rawY;
         st.lastTickMs = nowMs;
-        st.ema.fx = 0.0f; st.ema.fy = 0.0f;
+        st.ema.fx = 0.0f; st.ema.fy = 0.0f; st.ema.resX = 0.0f; st.ema.resY = 0.0f;
         return PF_SNAPPED;
+    }
+
+    // Cumulative drift guard: micro-steps eaten by the deadzone can lag the
+    // reported position behind the real cursor without bound; snap resyncs.
+    if (snapPx > 0) {
+        const long errX = rawX - st.lastRepX;
+        const long errY = rawY - st.lastRepY;
+        const long aeX = errX < 0 ? -errX : errX;
+        const long aeY = errY < 0 ? -errY : errY;
+        if (aeX > snapPx || aeY > snapPx) {
+            st.lastRawX = rawX; st.lastRawY = rawY;
+            st.lastRepX = rawX; st.lastRepY = rawY;
+            st.lastTickMs = nowMs;
+            st.ema.fx = 0.0f; st.ema.fy = 0.0f; st.ema.resX = 0.0f; st.ema.resY = 0.0f;
+            return PF_SNAPPED;
+        }
     }
 
     long dxf = dxr;

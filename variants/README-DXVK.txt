@@ -1,11 +1,11 @@
-Ryvo Tool v1.0.9 - DIRECTX / VULKAN MODES PACKAGE
+Ryvo Tool v1.1.10 - DIRECTX / VULKAN MODES PACKAGE
 ==============================================================
 Developer : tx14
 GitHub    : https://github.com/tx-14
 Discord   : https://discord.gg/gXu2uyXFx
 
-THIS PACKAGE: ryvo-tool-v1.0.9-x64-DirectX-Vulkan-InputNetwork.zip
-Contains the SAME x64 dinput8.dll as ryvo-tool-v1.0.9-x64-OpenGL-Standard-Bluestacks5.zip.
+THIS PACKAGE: ryvo-tool-v1.1.10-x64-DirectX-Vulkan-InputNetwork.zip
+Contains the SAME x64 dinput8.dll as ryvo-tool-v1.1.10-x64-OpenGL-Standard-Bluestacks5.zip.
 
 IMPORTANT CLARIFICATION - READ BEFORE USE:
 This mod's graphics features hook the OpenGL API. In an emulator's
@@ -15,7 +15,8 @@ clamp, mip downgrade, dither/smoothing blocks) stay INACTIVE in those
 modes. The DLL still loads safely (it forwards dinput8 normally) and
 the renderer-independent features DO work in every mode:
   * mouse input stabilizer (deadzone / EMA smoothing / snap)
-  * network trim (TCP_NODELAY attempt + 1ms timer resolution)
+  * network trim (TCP_NODELAY attempt + 1ms timer; opt-in via the GUI
+    Ping toggle or [network] Enabled=1 - shipped disabled)
   * live counters in XAdyoGraphico.log (stats:/input:/net: lines)
 
 For the full graphics benefit use an OpenGL renderer mode

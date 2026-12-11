@@ -9,6 +9,11 @@
 #include <windows.h>
 #include <GL/gl.h>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cctype>
+#include <string>
+#include <vector>
 
 extern "C" {
 HGLRC WINAPI wglCreateContext(HDC);
@@ -35,7 +40,7 @@ static void Pump(DWORD ms)
     }
 }
 
-int main()
+int main(int argc, char** argv)
 {
     WNDCLASSA wc = {};
     wc.lpfnWndProc = WndProc;
@@ -62,8 +67,29 @@ int main()
     if (!rc || !wglMakeCurrent(dc, rc)) { printf("context failed\n"); return 1; }
 
     // Load the rebuilt mod (it starts its own GUI + hooks + worker).
-    HMODULE mod = LoadLibraryA("C:\\Users\\Administrator\\Desktop\\dlls\\T1HAA-Graphics-Boost\\dinput8.dll");
-    printf("LoadLibrary(mod) = %p (err %lu)\n", (void*)mod, GetLastError());
+    // Path: argv[1], else ..\dinput8.dll (LoadLibrary relative paths resolve
+    // against the executable's folder, i.e. test\..\ = project root).
+    const char* dllPath = (argc > 1) ? argv[1] : "..\\dinput8.dll";
+    // HitVerify is shipped OFF; enable it in the INI beside the DLL for this
+    // run only, restoring the previous value at the end.
+    char iniPath[MAX_PATH] = {};
+    {
+        const char* ds = strrchr(dllPath, '\\');
+        if (ds && dllPath[1] == ':') snprintf(iniPath, sizeof(iniPath), "%.*s\\tx14Graphico.ini", (int)(ds - dllPath), dllPath);
+        else {
+            char exePath[MAX_PATH] = {};
+            GetModuleFileNameA(nullptr, exePath, MAX_PATH);
+            char* es = strrchr(exePath, '\\');
+            if (es) *es = 0;
+            snprintf(iniPath, sizeof(iniPath), "%s\\..\\tx14Graphico.ini", exePath);
+        }
+    }
+    const int prevHv = GetPrivateProfileIntA("calibration", "HitVerify", 0, iniPath);
+    WritePrivateProfileStringA("calibration", "HitVerify", "1", iniPath);
+    HMODULE mod = LoadLibraryA(dllPath);
+    if (!mod && argc == 1) { dllPath = ".\\dinput8.dll"; mod = LoadLibraryA(dllPath); }
+    printf("LoadLibrary(mod %s) = %p (err %lu)\n", dllPath, (void*)mod, GetLastError());
+    if (!mod) { printf("HVGLTEST: FAIL (could not load mod DLL)\n"); return 1; }
     Sleep(800);
 
     HWND gui = FindWindowW(L"Tx14AimCalibrationWindow", nullptr);
@@ -95,7 +121,58 @@ int main()
     PostMessageW(gui, WM_USER + 1, 0, 0);
     Pump(400);
 
-    printf("HVGLTEST DONE\n");
+    // Verify evidence in the mod log beside the DLL (last hitverify[cancel]: line).
+    bool ok = false;
+    {
+        wchar_t logPath[MAX_PATH] = {};
+        DWORD n = GetModuleFileNameW(mod, logPath, MAX_PATH);
+        wchar_t* s = n ? wcsrchr(logPath, L'\\') : nullptr;
+        if (s) {
+            size_t rem = MAX_PATH - (size_t)(s + 1 - logPath);
+            wcscpy_s(s + 1, rem, L"XAdyoGraphico.log");
+            HANDLE h = CreateFileW(logPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER sz = {};
+                if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= 4 * 1024 * 1024) {
+                    std::string data((size_t)sz.QuadPart, '\0');
+                    DWORD rd = 0;
+                    if (ReadFile(h, &data[0], (DWORD)data.size(), &rd, nullptr) && rd == data.size()) {
+                        const char* label = "hitverify[cancel]:";
+                        const char* p = data.c_str();
+                        const char* hit = nullptr;
+                        while (true) {
+                            const char* f = strstr(p, label);
+                            if (!f) break;
+                            hit = f;
+                            p = f + strlen(label);
+                        }
+                        std::vector<unsigned long long> nums;
+                        if (hit) {
+                            const char* q = hit + strlen(label);
+                            while (nums.size() < 5 && *q) {
+                                while (*q && !std::isdigit((unsigned char)*q)) ++q;
+                                if (!*q) break;
+                                char* end = nullptr;
+                                nums.push_back(std::strtoull(q, &end, 10));
+                                q = end;
+                            }
+                        }
+                        if (nums.size() >= 5) {
+                            ok = (nums[0] > 0 && nums[2] >= 2 && nums[3] >= 2);
+                            printf("log evidence: frames=%llu pulses=%llu dedup=%llu (expect >0/>=2/>=2)\n",
+                                   nums[0], nums[2], nums[3]);
+                        } else {
+                            printf("log evidence: hitverify[cancel] summary not found/incomplete\n");
+                        }
+                    }
+                }
+                CloseHandle(h);
+            }
+        }
+    }
+    WritePrivateProfileStringA("calibration", "HitVerify", prevHv ? "1" : "0", iniPath); // restore shipped value
+    printf(ok ? "HVGLTEST: PASS\n" : "HVGLTEST: FAIL\n");
     fflush(stdout);
-    return 0;
+    return ok ? 0 : 2;
 }

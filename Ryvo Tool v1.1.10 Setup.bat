@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title Ryvo Tool v1.0.9 Setup
+title Ryvo Tool v1.1.10 Setup
 if not "%~1"=="-Elevated" (
   net session >nul 2>&1
   if errorlevel 1 (
@@ -28,6 +28,7 @@ function Step([int]$n, [int]$total, [string]$text) {
 }
 function Fail([string]$msg, [int]$code = 1) {
     Write-Host ("ERROR: " + $msg) -ForegroundColor Red
+    if ($tmpDl -and (Test-Path -LiteralPath $tmpDl)) { Remove-Item -LiteralPath $tmpDl -Recurse -Force -ErrorAction SilentlyContinue }
     Pause-Exit $code
 }
 function Get-PeMachine([string]$Path) {
@@ -57,7 +58,7 @@ function Get-AssetName([string]$arch, [string]$tag) {
 }
 
 Write-Host '============================================================' -ForegroundColor DarkCyan
-Write-Host '  Ryvo Tool v1.0.9 Setup' -ForegroundColor White
+Write-Host '  Ryvo Tool v1.1.10 Setup' -ForegroundColor White
 Write-Host '  Graphics / Input / Network tuning for BlueStacks' -ForegroundColor Gray
 Write-Host '============================================================' -ForegroundColor DarkCyan
 Write-Host ''
@@ -72,6 +73,9 @@ if (-not (Test-Path -LiteralPath $exePath)) {
 }
 $arch = Get-PeMachine $exePath
 Write-Host ("  Found HD-Player.exe ($arch) in $emuDir") -ForegroundColor DarkGray
+if ($arch -ne 'x64' -and $arch -ne 'x86') {
+    Fail "Unrecognized emulator architecture ($arch). Install the matching package manually instead of this Setup."
+}
 
 Step 2 5 'Checking installed version'
 $installedDll = Join-Path $emuDir 'dinput8.dll'
@@ -124,6 +128,14 @@ if ($latestVer -and $asset -and (-not $installedVer -or $installedVer -lt $lates
         New-Item -ItemType Directory -Force -Path $tmpDl | Out-Null
         $zipPath = Join-Path $tmpDl 'pkg.zip'
         Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -UseBasicParsing -TimeoutSec 120
+        if ($asset.digest) {
+            $expectedDigest = ($asset.digest -replace '^sha256:', '').ToUpperInvariant()
+            $actualDigest = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
+            if ($actualDigest -ne $expectedDigest) { throw 'Downloaded package SHA-256 mismatch (possible tampering).' }
+            Write-Host '  SHA-256 verified.' -ForegroundColor DarkGray
+        } else {
+            Write-Host '  WARNING: release provides no asset digest; download is unverified.' -ForegroundColor Yellow
+        }
         $extract = Join-Path $tmpDl 'pkg'
         Expand-Archive -LiteralPath $zipPath -DestinationPath $extract -Force
         $found = Get-ChildItem -LiteralPath $extract -Recurse -Filter 'dinput8.dll' | Select-Object -First 1
@@ -134,6 +146,9 @@ if ($latestVer -and $asset -and (-not $installedVer -or $installedVer -lt $lates
         $expectedVer = $latestVer
         Write-Host '  Download complete.' -ForegroundColor DarkGray
     } catch {
+        if ($_.Exception.Message -match 'SHA-256 mismatch') {
+            Fail 'Download integrity check failed; refusing to fall back or install anything.'
+        }
         Write-Host ("  Download failed (" + $_.Exception.Message + "). Falling back to bundled files.") -ForegroundColor Yellow
         $sourceDll = $null; $sourceIni = $null; $expectedVer = $null
     }
@@ -150,17 +165,23 @@ if (-not $sourceDll) {
     }
 }
 if (-not (Test-Path -LiteralPath $sourceDll)) { Fail "Source DLL not found: $sourceDll" }
+$srcArch = Get-PeMachine $sourceDll
+if ($srcArch -ne $arch) {
+    Fail "Architecture mismatch: source DLL is $srcArch but HD-Player.exe is $arch. Refusing to install (would break launch with 0xc000007b)."
+}
 
 $running = Get-Process HD-Player -ErrorAction SilentlyContinue
 if ($running) {
-    $ans = Read-Host 'BlueStacks is running. Close it now so the DLL can be replaced? (Y/n)'
-    if ($ans -match '^[Nn]') { Fail 'Aborted by user. Close BlueStacks and run Setup again.' 2 }
-    $running | Stop-Process -Force
+    $ans = Read-Host 'BlueStacks is running. Close it now so the DLL can be replaced? (y/N)'
+    if ($ans -notmatch '^[Yy]') { Fail 'Aborted by user. Close BlueStacks and run Setup again.' 2 }
+    $targetProcs = Get-CimInstance Win32_Process -Filter "Name='HD-Player.exe'" | Where-Object { $_.ExecutablePath -eq $exePath }
+    if (-not $targetProcs) { Fail 'HD-Player is running from a different folder than the one selected. Close it manually.' 2 }
+    $targetProcs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
     for ($i = 0; $i -lt 20; $i++) {
-        if (-not (Get-Process HD-Player -ErrorAction SilentlyContinue)) { break }
+        if (-not ($targetProcs | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue })) { break }
         Start-Sleep -Milliseconds 500
     }
-    if (Get-Process HD-Player -ErrorAction SilentlyContinue) { Fail 'BlueStacks is still running. Close it manually and run Setup again.' 2 }
+    if ($targetProcs | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }) { Fail 'BlueStacks (selected folder) is still running. Close it manually and run Setup again.' 2 }
     Write-Host '  BlueStacks closed.' -ForegroundColor DarkGray
 }
 
@@ -172,21 +193,45 @@ foreach ($n in @('dinput8.dll', 'tx14Graphico.ini', 'XAdyoGraphico.ini')) {
     if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination (Join-Path $bk $n) -Force }
 }
 Write-Host ("  Backup: $bk") -ForegroundColor DarkGray
+# Prune older backups: keep the newest 3 in the emulator folder.
+Get-ChildItem -LiteralPath $emuDir -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -like 'ryvo_backup_*' -or $_.Name -like 't1haa_backup_*' } |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -Skip 3 |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force; Write-Host ("  Pruned old backup: " + $_.Name) -ForegroundColor DarkGray }
 
 $dstDll = Join-Path $emuDir 'dinput8.dll'
-Copy-Item -LiteralPath $sourceDll -Destination $dstDll -Force
-$dstIni = Join-Path $emuDir 'tx14Graphico.ini'
-if (-not (Test-Path -LiteralPath $dstIni)) {
-    if ($sourceIni) { Copy-Item -LiteralPath $sourceIni -Destination $dstIni -Force; Write-Host '  Installed default tx14Graphico.ini (none existed).' -ForegroundColor DarkGray }
-} else {
-    Write-Host '  Existing tx14Graphico.ini preserved.' -ForegroundColor DarkGray
+try {
+    Copy-Item -LiteralPath $sourceDll -Destination $dstDll -Force
+    $dstIni = Join-Path $emuDir 'tx14Graphico.ini'
+    if (-not (Test-Path -LiteralPath $dstIni)) {
+        if ($sourceIni) { Copy-Item -LiteralPath $sourceIni -Destination $dstIni -Force; Write-Host '  Installed default tx14Graphico.ini (none existed).' -ForegroundColor DarkGray }
+    } else {
+        Write-Host '  Existing tx14Graphico.ini preserved.' -ForegroundColor DarkGray
+    }
+} catch {
+    Write-Host ("  Install failed (" + $_.Exception.Message + ") - restoring backup...") -ForegroundColor Red
+    foreach ($n in @('dinput8.dll', 'tx14Graphico.ini', 'XAdyoGraphico.ini')) {
+        $b = Join-Path $bk $n; $d = Join-Path $emuDir $n
+        if (Test-Path -LiteralPath $b) { Copy-Item -LiteralPath $b -Destination $d -Force }
+        elseif ($n -ne 'XAdyoGraphico.ini' -and (Test-Path -LiteralPath $d)) { Remove-Item -LiteralPath $d -Force }
+    }
+    Fail "Install rolled back from backup in: $bk"
 }
-$legacyIni = Join-Path $emuDir 'XAdyoGraphico.ini'
-if (Test-Path -LiteralPath $legacyIni) { Remove-Item -LiteralPath $legacyIni -Force }
 
 $h1 = (Get-FileHash -LiteralPath $sourceDll -Algorithm SHA256).Hash
 $h2 = (Get-FileHash -LiteralPath $dstDll -Algorithm SHA256).Hash
-if ($h1 -ne $h2) { Fail "Hash mismatch after copy. Backup restored files are in: $bk" }
+if ($h1 -ne $h2) {
+    Write-Host '  Hash mismatch after copy - restoring backup...' -ForegroundColor Red
+    foreach ($n in @('dinput8.dll', 'tx14Graphico.ini', 'XAdyoGraphico.ini')) {
+        $b = Join-Path $bk $n; $d = Join-Path $emuDir $n
+        if (Test-Path -LiteralPath $b) { Copy-Item -LiteralPath $b -Destination $d -Force }
+        elseif ($n -ne 'XAdyoGraphico.ini' -and (Test-Path -LiteralPath $d)) { Remove-Item -LiteralPath $d -Force }
+    }
+    Fail "Install rolled back from backup in: $bk"
+}
+$legacyIni = Join-Path $emuDir 'XAdyoGraphico.ini'
+if (Test-Path -LiteralPath $legacyIni) { Remove-Item -LiteralPath $legacyIni -Force }
 $finalVer = Get-InstalledVersion $dstDll
 if ($expectedVer -and $finalVer) {
     $fvN = [version]::new($finalVer.Major, $finalVer.Minor, $finalVer.Build)
