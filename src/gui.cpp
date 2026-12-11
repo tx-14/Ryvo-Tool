@@ -210,11 +210,15 @@ FgSnapshot CaptureForegroundSnapshot()
     s.freeFire = TxIsFreeFireForeground();
     GetClassNameW(s.fg, s.cls, 128);
     GetWindowTextW(s.fg, s.title, 256);
-    // Accept our own window (toggle-off), the host process's window, or any
-    // BlueStacks player window by identity (owner may be a BS helper
-    // process). The guest-package Free Fire gate remains the real check.
-    s.ours = (s.fg == g_hwnd) ||
-             (s.freeFire && (s.pidMatch || IsBlueStacksPlayerWindow(s.cls, s.title)));
+    // Accept our own window (toggle-off) or ANY window owned by this
+    // process (the BlueStacks launcher/game window: opening the GUI there
+    // is harmless and must not depend on the guest-package tracker), or a
+    // BlueStacks player window from a helper process while Free Fire is
+    // displayed. (Field failure 2026-12-11: the Free-Fire-only gate
+    // silently rejected every press - pidMatch=1, freeFire=0, ours=0 -
+    // whenever the tracker missed the package.)
+    s.ours = (s.fg == g_hwnd) || s.pidMatch ||
+             (s.freeFire && IsBlueStacksPlayerWindow(s.cls, s.title));
     return s;
 }
 
@@ -257,18 +261,20 @@ EmuSens ReadEmulatorSens()
     wchar_t* dirName = slash;
     while (dirName > exePath && *(dirName - 1) != L'\\') --dirName;
     wchar_t pd[MAX_PATH] = {};
-    PWSTR pdPtr = nullptr;
     {
-        // Dynamic resolve: i686 MinGW headers lack SHGetKnownFolderPath.
-        typedef HRESULT (WINAPI *PFN_SHGetKnownFolderPath)(REFKNOWNFOLDERID, DWORD, HANDLE, PWSTR*);
-        static const GUID kFolderProgramData = {0x62AB5D82, 0x1C39, 0x46AD, {0x8D, 0xA8, 0xB9, 0x8F, 0x6F, 0x39, 0xF1, 0x47}};
+        // SHGetFolderPathW(CSIDL_COMMON_APPDATA) dynamically (both header
+        // sets declare it; a hand-typed FOLDERID GUID proved wrong in the
+        // field - see main.cpp GetProgramDataDirW).
+        typedef HRESULT (WINAPI *PFN_SHGetFolderPathW)(HWND, int, HANDLE, DWORD, LPWSTR);
         HMODULE sh32 = GetModuleHandleW(L"shell32.dll");
         if (!sh32) sh32 = LoadLibraryW(L"shell32.dll");
-        PFN_SHGetKnownFolderPath pfn = sh32 ? (PFN_SHGetKnownFolderPath)GetProcAddress(sh32, "SHGetKnownFolderPath") : nullptr;
-        if (!pfn || FAILED(pfn(kFolderProgramData, 0, nullptr, &pdPtr)) || !pdPtr) return out;
+        PFN_SHGetFolderPathW pfn = sh32 ? (PFN_SHGetFolderPathW)GetProcAddress(sh32, "SHGetFolderPathW") : nullptr;
+        bool ok = pfn && SUCCEEDED(pfn(nullptr, 0x0023 /*CSIDL_COMMON_APPDATA*/, nullptr, 0, pd)) && pd[0];
+        if (!ok) {
+            DWORD n = GetEnvironmentVariableW(L"ProgramData", pd, MAX_PATH);
+            if (!n || n >= MAX_PATH) return out;
+        }
     }
-    wcscpy_s(pd, pdPtr);
-    CoTaskMemFree(pdPtr);
     wchar_t cfgPath[1024];
     swprintf_s(cfgPath, L"%s\\%s\\Engine\\UserData\\InputMapper\\com.dts.freefireth.cfg", pd, dirName);
     HANDLE h = CreateFileW(cfgPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);

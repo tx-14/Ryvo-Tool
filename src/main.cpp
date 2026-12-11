@@ -1631,8 +1631,9 @@ LONG TxGuiSwapsCount() { return g_swaps; }
 // BlueStacks logs `hcallOnActivityDisplayedClbk : package = <pkg>` every
 // time an Android app becomes the displayed guest app (Nova launcher at
 // boot, com.dts.freefireth when Free Fire runs, launcher again on exit).
-// We tail that log incrementally and gate the GUI hotkey on the last
-// displayed package being Free Fire: the GUI only works inside Free Fire.
+// We tail that log incrementally and track the last displayed package
+// (informational for the hotkey snapshot; the gate itself keys on our own
+// process window - see gui.cpp CaptureForegroundSnapshot).
 static CRITICAL_SECTION g_guestPkgCs;
 static bool g_guestPkgCsInit = false;
 static std::string g_guestPackage; // last displayed package ("" = unknown)
@@ -1710,20 +1711,22 @@ static unsigned long long GuestTrackerReadRange(HANDLE h, unsigned long long sta
 
 static bool GetProgramDataDirW(wchar_t* out, size_t outChars)
 {
-    // Resolved dynamically: the i686 MinGW headers do not declare
-    // SHGetKnownFolderPath, and FOLDERID_ProgramData needs -luuid there.
-    typedef HRESULT (WINAPI *PFN_SHGetKnownFolderPath)(REFKNOWNFOLDERID, DWORD, HANDLE, PWSTR*);
-    static const GUID kFolderProgramData = {0x62AB5D82, 0x1C39, 0x46AD, {0x8D, 0xA8, 0xB9, 0x8F, 0x6F, 0x39, 0xF1, 0x47}};
+    // SHGetFolderPathW(CSIDL_COMMON_APPDATA) resolved dynamically: declared
+    // in both MinGW header sets (SHGetKnownFolderPath is not on i686, and a
+    // hand-typed FOLDERID GUID constant proved error-prone - field failure
+    // 2026-12-11: wrong GUID bytes silently disabled the guest tracker).
+    // Callers pass >= MAX_PATH buffers as this API requires.
     HMODULE sh32 = GetModuleHandleW(L"shell32.dll");
     if (!sh32) sh32 = LoadLibraryW(L"shell32.dll");
-    if (!sh32) return false;
-    PFN_SHGetKnownFolderPath pfn = (PFN_SHGetKnownFolderPath)GetProcAddress(sh32, "SHGetKnownFolderPath");
-    if (!pfn) return false;
-    PWSTR p = nullptr;
-    if (FAILED(pfn(kFolderProgramData, 0, nullptr, &p)) || !p) return false;
-    wcscpy_s(out, outChars, p);
-    CoTaskMemFree(p);
-    return true;
+    if (sh32) {
+        typedef HRESULT (WINAPI *PFN_SHGetFolderPathW)(HWND, int, HANDLE, DWORD, LPWSTR);
+        PFN_SHGetFolderPathW pfn = (PFN_SHGetFolderPathW)GetProcAddress(sh32, "SHGetFolderPathW");
+        if (pfn && SUCCEEDED(pfn(nullptr, 0x0023 /*CSIDL_COMMON_APPDATA*/, nullptr, 0, out)) &&
+            out[0] && wcslen(out) < outChars)
+            return true;
+    }
+    DWORD n = GetEnvironmentVariableW(L"ProgramData", out, (DWORD)outChars);
+    return n > 0 && n < outChars;
 }
 
 static void GuestTrackerResolvePath()
