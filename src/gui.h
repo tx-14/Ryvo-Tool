@@ -17,9 +17,9 @@ extern volatile LONG g_measuring;
 // No-op unless a measurement is running. source: 0=raw, 1=cursor poll, 2=window msg.
 void FlickFeed(unsigned long long tUs, long dx, long dy, bool rmb, unsigned char source);
 
-// Phase 0 hit verification (diagnostic): ROI sample from the GL swap thread
-// and fire-button edges from the input hooks, only while measuring. Counters
-// are logged to XAdyoGraphico.log and never influence gains/suggestions.
+// Phase 0 hit verification: ROI sample from the GL swap thread and
+// fire-button edges from the input hooks, only while measuring. Counters
+// are logged, and head/body pulses gate the analyzer's VGain suggestion.
 void HitVerifyFeedFrame(unsigned long long tUs, const unsigned char* px, int w, int h);
 void HitVerifyFeedShot(unsigned long long tUs, bool down);
 

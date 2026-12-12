@@ -124,6 +124,7 @@
 // ---------------------------------------------------------------------------
 static HINSTANCE g_self = nullptr;
 static HMODULE   g_gl   = nullptr;
+static bool      g_openglIsWrapper = false; // non-system opengl32 (ReShade-style): readback path disabled
 
 // Build "<dll dir><leaf>" as a wide path (unicode-safe), then convert to
 // the system ANSI codepage for the existing ANSI APIs. Returns false on
@@ -1369,6 +1370,7 @@ static bool ResolveReadbackFns()
 static void HitVerifyCaptureGL()
 {
     if (!InterlockedCompareExchange(&g_measuring, 0, 0)) return; // hot path: not measuring
+    if (g_openglIsWrapper) return; // never glReadPixels through a wrapper stack (context/pbuffer interference)
     if (!TxUiHitVerifyOn() || s_rbFailed) return;
     if (!ResolveReadbackFns()) return;
 
@@ -2902,6 +2904,7 @@ static DWORD WINAPI Worker(LPVOID)
         GetModuleFileNameA(g_gl, mod, MAX_PATH);
         Log("opengl32 module: %s", mod);
         if (!OpenglIsSystem(g_gl)) {
+            g_openglIsWrapper = true;
             // ReShade-style sideloaded wrapper: two interceptors on the same
             // GL API produce resource-leak warnings and pbuffer release
             // failures in the wrapper's log. Skip our GL hooks (input,
@@ -2911,7 +2914,7 @@ static DWORD WINAPI Worker(LPVOID)
                     "Skipping GL hooks to avoid double interception; remove that opengl32.dll from "
                     "the emulator folder to enable Ryvo graphics, or set [graphics] AllowWrapperGlHooks=1 to force.");
             } else {
-                Log("WARNING: non-system opengl32.dll detected; AllowWrapperGlHooks=1 - installing GL hooks anyway (double-interception risk accepted).");
+                Log("WARNING: non-system opengl32.dll detected; AllowWrapperGlHooks=1 - installing GL hooks in ReShade-compatible mode (hooks chain through the wrapper; pixel readback disabled).");
                 InstallGLHooks(g_gl);
             }
         } else {
