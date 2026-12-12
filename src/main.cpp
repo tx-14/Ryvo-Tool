@@ -1271,7 +1271,8 @@ static void APIENTRY Detour_glBindTexture(GLenum target, GLuint texture)
     const Config cfg = SnapshotCfg();
     bool isWorld = false, isLarge = false;
     (void)TierBiasFor((GLsizei)w, (GLsizei)h, cfg, &isWorld, &isLarge);
-    const int desiredBase = isLarge ? 3 : (isWorld ? 2 : 0);
+    const int desiredBase = isLarge ? (cfg.biasLarge >= 3.25f ? 4 : 3)
+                                    : (isWorld ? (cfg.bias >= 2.5f ? 3 : 2) : 0);
     if (desiredBase > 0 && o_glTexParameteri) {
         int top = 0;
         for (int lvl = 1; lvl <= desiredBase; ++lvl) {
