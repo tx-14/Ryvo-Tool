@@ -63,6 +63,9 @@
 #ifndef GL_TEXTURE_LOD_BIAS
 #define GL_TEXTURE_LOD_BIAS 0x8501
 #endif
+#ifndef GL_TEXTURE_BASE_LEVEL
+#define GL_TEXTURE_BASE_LEVEL 0x813C
+#endif
 #ifndef GL_TEXTURE_MIN_FILTER
 #define GL_TEXTURE_MIN_FILTER 0x2801
 #endif
@@ -1211,6 +1214,7 @@ typedef void (APIENTRY *PFN_glGetTexLevelParameteriv)(GLenum, GLint, GLenum, GLi
 static PFN_glBindTexture    o_glBindTexture = nullptr;
 static PFN_glDeleteTextures o_glDeleteTextures = nullptr;
 static volatile LONG g_bindBiasApplied = 0;
+static volatile LONG g_bindBaseForced = 0;
 static std::mutex g_bindMu;
 static std::unordered_set<unsigned long long> g_bindAppliedSet;
 
@@ -1240,18 +1244,47 @@ static void APIENTRY Detour_glBindTexture(GLenum target, GLuint texture)
     {
         std::lock_guard<std::mutex> lk(g_bindMu);
         if (g_bindAppliedSet.find(key) != g_bindAppliedSet.end()) return;
-        g_bindAppliedSet.insert(key);
     }
-    InterlockedIncrement(&g_bindBiasApplied);
     PFN_glGetTexLevelParameteriv getLvl = ResolveGetTexLevelParamIv();
     if (!getLvl) { InterlockedIncrement(&g_bindQueryFail); return; }
     GLint w = 0, h = 0;
     getLvl(target, 0, GL_TEXTURE_WIDTH, &w);
     getLvl(target, 0, GL_TEXTURE_HEIGHT, &h);
-    if (w > 0 && h > 0)
-        ApplyBias(target, (GLsizei)w, (GLsizei)h);
-    else
+    if (w <= 0 || h <= 0) {
+        // Pre-upload bind (no image allocated yet): do NOT cache - the old
+        // insert-before-query poisoned every texture whose first bind
+        // preceded its upload (field: bindQueryFail == bindApplied, 818/818,
+        // yet lobby textures stayed sharp). Retry on the next bind.
         InterlockedIncrement(&g_bindQueryFail);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_bindMu);
+        if (!g_bindAppliedSet.insert(key).second) return; // raced by another thread
+    }
+    InterlockedIncrement(&g_bindBiasApplied);
+    ApplyBias(target, (GLsizei)w, (GLsizei)h);
+    // Force a coarse base mip level: guarantees a visible reduction even
+    // at mild minification, and under FpsBoost's forced LINEAR min-filter
+    // (which samples BASE_LEVEL). Probe level existence continuously so
+    // the texture stays complete.
+    const Config cfg = SnapshotCfg();
+    bool isWorld = false, isLarge = false;
+    (void)TierBiasFor((GLsizei)w, (GLsizei)h, cfg, &isWorld, &isLarge);
+    const int desiredBase = isLarge ? 3 : (isWorld ? 2 : 0);
+    if (desiredBase > 0 && o_glTexParameteri) {
+        int top = 0;
+        for (int lvl = 1; lvl <= desiredBase; ++lvl) {
+            GLint lw = 0;
+            getLvl(target, lvl, GL_TEXTURE_WIDTH, &lw);
+            if (lw <= 0) break;
+            top = lvl;
+        }
+        if (top > 0) {
+            o_glTexParameteri(target, GL_TEXTURE_BASE_LEVEL, top);
+            InterlockedIncrement(&g_bindBaseForced);
+        }
+    }
 }
 
 static void APIENTRY Detour_glDeleteTextures(GLsizei n, const GLuint* textures)
@@ -3047,7 +3080,8 @@ static void WriteSessionJson()
         "  \"biasVerifyBad\": %ld,\n"
         "  \"bindBiasApplied\": %ld,\n"
         "  \"paramBiasForced\": %ld,\n"
-        "  \"bindQueryFail\": %ld\n"
+        "  \"bindQueryFail\": %ld,\n"
+        "  \"bindBaseForced\": %ld\n"
         "}\n",
         (unsigned long)GetCurrentProcessId(), secs,
         (long)g_sessSamples, (long)act, avg,
@@ -3060,7 +3094,8 @@ static void WriteSessionJson()
         (long)InterlockedCompareExchange(&g_biasVerifyBad, 0, 0),
         (long)InterlockedCompareExchange(&g_bindBiasApplied, 0, 0),
         (long)InterlockedCompareExchange(&g_paramBiasForced, 0, 0),
-        (long)InterlockedCompareExchange(&g_bindQueryFail, 0, 0));
+        (long)InterlockedCompareExchange(&g_bindQueryFail, 0, 0),
+        (long)InterlockedCompareExchange(&g_bindBaseForced, 0, 0));
     if (n <= 0) return;
     if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
     if (PathIsReparsePointW(wp)) return; // never truncate through a planted link
@@ -3278,7 +3313,7 @@ static DWORD WINAPI Worker(LPVOID)
         LONG mss = InterlockedExchange(&g_msaaSeen, 0);
         LONG msk = InterlockedExchange(&g_mipSkipped, 0);
 
-        Log("stats: fps=%.1f swaps=%ld worldTex=%ld uiTex=%ld largeTex=%ld msaaSeen=%ld msaaClamped=%ld aniso=%ld cheapMips=%ld samplerBinds=%ld blockedEnables=%ld gapP95Ms=%ld adaptOff=%.3f mipSkipped=%ld biasOk=%ld biasBad=%ld bindApplied=%ld paramForced=%ld bindQueryFail=%ld",
+        Log("stats: fps=%.1f swaps=%ld worldTex=%ld uiTex=%ld largeTex=%ld msaaSeen=%ld msaaClamped=%ld aniso=%ld cheapMips=%ld samplerBinds=%ld blockedEnables=%ld gapP95Ms=%ld adaptOff=%.3f mipSkipped=%ld biasOk=%ld biasBad=%ld bindApplied=%ld paramForced=%ld bindQueryFail=%ld bindBaseForced=%ld",
             fps, (long)swaps, (long)g_world, (long)g_ui, (long)lrg, (long)mss, (long)msc,
             (long)g_aniso, (long)g_mip, (long)g_samplerBinds, (long)g_stateBlocked,
             (long)gapP95, (double)adaptOffNow, (long)msk,
@@ -3286,7 +3321,8 @@ static DWORD WINAPI Worker(LPVOID)
             (long)InterlockedCompareExchange(&g_biasVerifyBad, 0, 0),
             (long)InterlockedCompareExchange(&g_bindBiasApplied, 0, 0),
             (long)InterlockedCompareExchange(&g_paramBiasForced, 0, 0),
-            (long)InterlockedCompareExchange(&g_bindQueryFail, 0, 0));
+            (long)InterlockedCompareExchange(&g_bindQueryFail, 0, 0),
+            (long)InterlockedCompareExchange(&g_bindBaseForced, 0, 0));
 
         if (g_cfg.inLogStats) {
             Log("input: rawCalls=%ld rawMouse=%ld filtered=%ld clamped=%ld zeroed=%ld avgDx=%.1f avgDy=%.1f maxD=%ld regDevices=%ld keys=%ld wmInput=%ld",

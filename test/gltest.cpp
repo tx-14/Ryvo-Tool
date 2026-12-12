@@ -16,6 +16,9 @@ PROC  WINAPI wglGetProcAddress(LPCSTR);
 #ifndef GL_TEXTURE_LOD_BIAS
 #define GL_TEXTURE_LOD_BIAS 0x8501
 #endif
+#ifndef GL_TEXTURE_BASE_LEVEL
+#define GL_TEXTURE_BASE_LEVEL 0x813C
+#endif
 #ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
 #define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
 #endif
@@ -120,6 +123,21 @@ int main(int argc, char** argv)
         glGetTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, &bForced); // no rebind: read the forced value back
     }
     printf("VERIFY: forced_param_bias=%.2f (expect 2.00: param reset overridden)\n", bForced);
+
+    // --- base-level forcing on a mipmapped texture ---
+    GLint baseLvl = -1;
+    {
+        GLuint mipTex = 0;
+        glGenTextures(1, &mipTex);
+        glBindTexture(GL_TEXTURE_2D, mipTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexImage2D(GL_TEXTURE_2D, 1, GL_RGBA, 128, 128, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexImage2D(GL_TEXTURE_2D, 2, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glBindTexture(GL_TEXTURE_2D, mipTex); // first post-upload bind: bind detour must force BASE_LEVEL=2 (world tier)
+        glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, &baseLvl);
+        printf("VERIFY: base_level=%d (expect 2 on mipmapped world texture)\n", (int)baseLvl);
+        glDeleteTextures(1, &mipTex);
+    }
 
     // --- MSAA clamp (soft: needs GL3/ARB pointers via wglGetProcAddress) ----
     int msaaSamples = -2; // -2 = skipped, otherwise clamped samples value
@@ -234,7 +252,7 @@ int main(int argc, char** argv)
     printf("VERIFY: tcp_nodelay=%d (expect %d from INI [network] Enabled+NoDelay)\n", noDelayVal, expectedNoDelay);
 
     bool ok = (bSmall == 0.0f) && (bLarge > 1.4f) && (bLarge < 1.6f) &&
-              (bHuge > 1.9f) && (bHuge < 2.1f) && (bForced > 1.9f) && (bForced < 2.1f) &&
+              (bHuge > 1.9f) && (bHuge < 2.1f) && (bForced > 1.9f) && (bForced < 2.1f) && (baseLvl == 2) &&
               (aniso == 1.0f) && (minFilter == GL_LINEAR_MIPMAP_NEAREST) &&
               (ditherOn == GL_FALSE) && (fogOn == GL_TRUE) &&
               (noDelayVal == expectedNoDelay) &&
