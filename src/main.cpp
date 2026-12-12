@@ -1025,15 +1025,13 @@ static PFN_glGetTexParameterfv ResolveGetTexParamFv()
     return cached;
 }
 
-static void ApplyBias(GLenum target, GLsizei w, GLsizei h)
+static float TierBiasFor(GLsizei w, GLsizei h, const Config& cfg, bool* isWorld, bool* isLarge)
 {
-    if (w <= 0 || h <= 0) return;
-    if (!BiasSupported(target)) return;
-
-    const Config cfg = SnapshotCfg();
     int m = (w < h) ? w : h;
     bool large = (m >= cfg.largeTexSize);
     bool world = (m >= cfg.minTexSize);
+    if (isWorld) *isWorld = world;
+    if (isLarge) *isLarge = large;
     float b = large ? cfg.biasLarge : (world ? cfg.bias : cfg.uiBias);
     if (world) {
         long offM = InterlockedCompareExchange(&g_adaptOffsetMilli, 0, 0);
@@ -1042,6 +1040,17 @@ static void ApplyBias(GLenum target, GLsizei w, GLsizei h)
     if (!std::isfinite(b)) b = world ? cfg.bias : cfg.uiBias;
     if (b < -2.0f) b = -2.0f;
     if (b > 4.0f) b = 4.0f;
+    return b;
+}
+
+static void ApplyBias(GLenum target, GLsizei w, GLsizei h)
+{
+    if (w <= 0 || h <= 0) return;
+    if (!BiasSupported(target)) return;
+
+    const Config cfg = SnapshotCfg();
+    bool large = false, world = false;
+    float b = TierBiasFor(w, h, cfg, &world, &large);
 
     PFN_glTexParameterf set = BiasSetFn();
     // Cube maps: parameters are per texture-object, so the base target
@@ -1095,9 +1104,58 @@ static void APIENTRY Detour_glTexStorage2D(GLenum target, GLsizei levels, GLenum
     ApplyBias(target, width, height);
 }
 
+typedef void (APIENTRY *PFN_glGetTexLevelParameteriv)(GLenum, GLint, GLenum, GLint*);
+typedef void (APIENTRY *PFN_glGetIntegerv)(GLenum, GLint*);
+static volatile LONG g_paramBiasForced = 0;
+static volatile LONG g_bindQueryFail = 0;
+static PFN_glGetTexLevelParameteriv ResolveGetTexLevelParamIv(); // defined with the bind detour below
+static PFN_glGetIntegerv ResolveGetIntegerv()
+{
+    static PFN_glGetIntegerv cached = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        if (g_gl) cached = (PFN_glGetIntegerv)GetProcAddress(g_gl, "glGetIntegerv");
+        if (!cached && o_wglGetProcAddress)
+            cached = (PFN_glGetIntegerv)o_wglGetProcAddress("glGetIntegerv");
+    }
+    return cached;
+}
+// Tier bias for the texture currently bound to `target` (by level-0 size).
+// Used to override translator re-applications of guest texture parameters:
+// AGA re-applies guest state (incl. LOD_BIAS default 0) after bind/create,
+// silently undoing ApplyBias - forcing here wins because it happens at the
+// exact call that would reset the value.
+static bool ForcedBiasForBound(GLenum target, GLfloat& outBias)
+{
+    if (target != GL_TEXTURE_2D && target != GL_TEXTURE_CUBE_MAP) return false;
+    PFN_glGetIntegerv getI = ResolveGetIntegerv();
+    PFN_glGetTexLevelParameteriv getLvl = ResolveGetTexLevelParamIv();
+    if (!getI || !getLvl) return false;
+    GLint tid = 0;
+    getI(target == GL_TEXTURE_2D ? 0x8069 /*GL_TEXTURE_BINDING_2D*/ : 0x851A /*GL_TEXTURE_BINDING_CUBE_MAP*/, &tid);
+    if (!tid) return false;
+    GLint w = 0, h = 0;
+    getLvl(target, 0, GL_TEXTURE_WIDTH, &w);
+    getLvl(target, 0, GL_TEXTURE_HEIGHT, &h);
+    if (w <= 0 || h <= 0) {
+        InterlockedIncrement(&g_bindQueryFail);
+        return false;
+    }
+    const Config cfg = SnapshotCfg();
+    outBias = TierBiasFor((GLsizei)w, (GLsizei)h, cfg, nullptr, nullptr);
+    return true;
+}
+
 static void APIENTRY Detour_glTexParameterf(GLenum target, GLenum pname, GLfloat param)
 {
-    if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT && SnapshotCfg().disableAniso) {
+    if (pname == GL_TEXTURE_LOD_BIAS) {
+        GLfloat forced;
+        if (ForcedBiasForBound(target, forced)) {
+            param = forced;
+            InterlockedIncrement(&g_paramBiasForced);
+        }
+    } else if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT && SnapshotCfg().disableAniso) {
         param = 1.0f;
         InterlockedIncrement(&g_aniso);
     }
@@ -1107,6 +1165,13 @@ static void APIENTRY Detour_glTexParameterf(GLenum target, GLenum pname, GLfloat
 static void APIENTRY Detour_glTexParameteri(GLenum target, GLenum pname, GLint param)
 {
     const Config cfg = SnapshotCfg();
+    if (pname == GL_TEXTURE_LOD_BIAS) {
+        GLfloat forced;
+        if (ForcedBiasForBound(target, forced)) {
+            InterlockedIncrement(&g_paramBiasForced);
+            if (o_glTexParameterf) { o_glTexParameterf(target, pname, forced); return; }
+        }
+    }
     if (pname == GL_TEXTURE_MIN_FILTER) {
         if (cfg.fpsBoost) {
             // Mip generation is skipped under FPS Boost: force a non-mip
@@ -1179,12 +1244,14 @@ static void APIENTRY Detour_glBindTexture(GLenum target, GLuint texture)
     }
     InterlockedIncrement(&g_bindBiasApplied);
     PFN_glGetTexLevelParameteriv getLvl = ResolveGetTexLevelParamIv();
-    if (!getLvl) return;
+    if (!getLvl) { InterlockedIncrement(&g_bindQueryFail); return; }
     GLint w = 0, h = 0;
     getLvl(target, 0, GL_TEXTURE_WIDTH, &w);
     getLvl(target, 0, GL_TEXTURE_HEIGHT, &h);
     if (w > 0 && h > 0)
         ApplyBias(target, (GLsizei)w, (GLsizei)h);
+    else
+        InterlockedIncrement(&g_bindQueryFail);
 }
 
 static void APIENTRY Detour_glDeleteTextures(GLsizei n, const GLuint* textures)
@@ -1211,7 +1278,13 @@ static void APIENTRY Detour_glBindSampler(GLuint unit, GLuint sampler)
 
 static void APIENTRY Detour_glSamplerParameterf(GLuint sampler, GLenum pname, GLfloat param)
 {
-    if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT && SnapshotCfg().disableAniso) {
+    if (pname == GL_TEXTURE_LOD_BIAS) {
+        const Config sc = SnapshotCfg();
+        if (sc.samplerBias) {
+            param = sc.bias;
+            InterlockedIncrement(&g_paramBiasForced);
+        }
+    } else if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT && SnapshotCfg().disableAniso) {
         param = 1.0f;
         InterlockedIncrement(&g_aniso);
     }
@@ -2972,7 +3045,9 @@ static void WriteSessionJson()
         "  \"adaptOffset\": %.2f,\n"
         "  \"biasVerifyOk\": %ld,\n"
         "  \"biasVerifyBad\": %ld,\n"
-        "  \"bindBiasApplied\": %ld\n"
+        "  \"bindBiasApplied\": %ld,\n"
+        "  \"paramBiasForced\": %ld,\n"
+        "  \"bindQueryFail\": %ld\n"
         "}\n",
         (unsigned long)GetCurrentProcessId(), secs,
         (long)g_sessSamples, (long)act, avg,
@@ -2983,7 +3058,9 @@ static void WriteSessionJson()
         (double)InterlockedCompareExchange(&g_adaptOffsetMilli, 0, 0) / 1000.0,
         (long)InterlockedCompareExchange(&g_biasVerifyOk, 0, 0),
         (long)InterlockedCompareExchange(&g_biasVerifyBad, 0, 0),
-        (long)InterlockedCompareExchange(&g_bindBiasApplied, 0, 0));
+        (long)InterlockedCompareExchange(&g_bindBiasApplied, 0, 0),
+        (long)InterlockedCompareExchange(&g_paramBiasForced, 0, 0),
+        (long)InterlockedCompareExchange(&g_bindQueryFail, 0, 0));
     if (n <= 0) return;
     if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
     if (PathIsReparsePointW(wp)) return; // never truncate through a planted link
@@ -3201,13 +3278,15 @@ static DWORD WINAPI Worker(LPVOID)
         LONG mss = InterlockedExchange(&g_msaaSeen, 0);
         LONG msk = InterlockedExchange(&g_mipSkipped, 0);
 
-        Log("stats: fps=%.1f swaps=%ld worldTex=%ld uiTex=%ld largeTex=%ld msaaSeen=%ld msaaClamped=%ld aniso=%ld cheapMips=%ld samplerBinds=%ld blockedEnables=%ld gapP95Ms=%ld adaptOff=%.3f mipSkipped=%ld biasOk=%ld biasBad=%ld bindApplied=%ld",
+        Log("stats: fps=%.1f swaps=%ld worldTex=%ld uiTex=%ld largeTex=%ld msaaSeen=%ld msaaClamped=%ld aniso=%ld cheapMips=%ld samplerBinds=%ld blockedEnables=%ld gapP95Ms=%ld adaptOff=%.3f mipSkipped=%ld biasOk=%ld biasBad=%ld bindApplied=%ld paramForced=%ld bindQueryFail=%ld",
             fps, (long)swaps, (long)g_world, (long)g_ui, (long)lrg, (long)mss, (long)msc,
             (long)g_aniso, (long)g_mip, (long)g_samplerBinds, (long)g_stateBlocked,
             (long)gapP95, (double)adaptOffNow, (long)msk,
             (long)InterlockedCompareExchange(&g_biasVerifyOk, 0, 0),
             (long)InterlockedCompareExchange(&g_biasVerifyBad, 0, 0),
-            (long)InterlockedCompareExchange(&g_bindBiasApplied, 0, 0));
+            (long)InterlockedCompareExchange(&g_bindBiasApplied, 0, 0),
+            (long)InterlockedCompareExchange(&g_paramBiasForced, 0, 0),
+            (long)InterlockedCompareExchange(&g_bindQueryFail, 0, 0));
 
         if (g_cfg.inLogStats) {
             Log("input: rawCalls=%ld rawMouse=%ld filtered=%ld clamped=%ld zeroed=%ld avgDx=%.1f avgDy=%.1f maxD=%ld regDevices=%ld keys=%ld wmInput=%ld",
