@@ -1140,6 +1140,64 @@ static void APIENTRY Detour_glEnable(GLenum cap)
     o_glEnable(cap);
 }
 
+typedef void (APIENTRY *PFN_glBindTexture)(GLenum, GLuint);
+typedef void (APIENTRY *PFN_glDeleteTextures)(GLsizei, const GLuint*);
+typedef void (APIENTRY *PFN_glGetTexLevelParameteriv)(GLenum, GLint, GLenum, GLint*);
+static PFN_glBindTexture    o_glBindTexture = nullptr;
+static PFN_glDeleteTextures o_glDeleteTextures = nullptr;
+static volatile LONG g_bindBiasApplied = 0;
+static std::mutex g_bindMu;
+static std::unordered_set<unsigned long long> g_bindAppliedSet;
+
+static PFN_glGetTexLevelParameteriv ResolveGetTexLevelParamIv()
+{
+    static PFN_glGetTexLevelParameteriv cached = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        if (g_gl) cached = (PFN_glGetTexLevelParameteriv)GetProcAddress(g_gl, "glGetTexLevelParameteriv");
+        if (!cached && o_wglGetProcAddress)
+            cached = (PFN_glGetTexLevelParameteriv)o_wglGetProcAddress("glGetTexLevelParameteriv");
+    }
+    return cached;
+}
+
+// First-bind bias application: textures that never pass through our
+// creation hooks (created before hook installation, or sourced via
+// EGLImage/gralloc in the AGA translator) still get their tier bias the
+// first time they are bound for sampling. Once per texture id (cache is
+// cleared per-id by the glDeleteTextures detour for id reuse safety).
+static void APIENTRY Detour_glBindTexture(GLenum target, GLuint texture)
+{
+    o_glBindTexture(target, texture);
+    if (!texture || target != GL_TEXTURE_2D) return;
+    const unsigned long long key = ((unsigned long long)(unsigned int)target << 32) | (unsigned int)texture;
+    {
+        std::lock_guard<std::mutex> lk(g_bindMu);
+        if (g_bindAppliedSet.find(key) != g_bindAppliedSet.end()) return;
+        g_bindAppliedSet.insert(key);
+    }
+    InterlockedIncrement(&g_bindBiasApplied);
+    PFN_glGetTexLevelParameteriv getLvl = ResolveGetTexLevelParamIv();
+    if (!getLvl) return;
+    GLint w = 0, h = 0;
+    getLvl(target, 0, GL_TEXTURE_WIDTH, &w);
+    getLvl(target, 0, GL_TEXTURE_HEIGHT, &h);
+    if (w > 0 && h > 0)
+        ApplyBias(target, (GLsizei)w, (GLsizei)h);
+}
+
+static void APIENTRY Detour_glDeleteTextures(GLsizei n, const GLuint* textures)
+{
+    o_glDeleteTextures(n, textures);
+    if (!textures || n <= 0) return;
+    std::lock_guard<std::mutex> lk(g_bindMu);
+    for (GLsizei i = 0; i < n; ++i) {
+        g_bindAppliedSet.erase(((unsigned long long)(unsigned int)GL_TEXTURE_2D << 32) | (unsigned int)textures[i]);
+        g_bindAppliedSet.erase(((unsigned long long)(unsigned int)GL_TEXTURE_CUBE_MAP << 32) | (unsigned int)textures[i]);
+    }
+}
+
 static void APIENTRY Detour_glBindSampler(GLuint unit, GLuint sampler)
 {
     if (sampler != 0) {
@@ -1331,6 +1389,10 @@ static void* InstallByName(const char* name, void* target)
         return InstallNamed(name, target, (void*)&Detour_glGenerateMipmap, (void**)&o_glGenerateMipmap);
     if (strcmp(name, "wglSwapIntervalEXT") == 0)
         return InstallNamed(name, target, (void*)&Detour_wglSwapIntervalEXT, (void**)&o_wglSwapIntervalEXT);
+    if (strcmp(name, "glBindTexture") == 0)
+        return InstallNamed(name, target, (void*)&Detour_glBindTexture, (void**)&o_glBindTexture);
+    if (strcmp(name, "glDeleteTextures") == 0)
+        return InstallNamed(name, target, (void*)&Detour_glDeleteTextures, (void**)&o_glDeleteTextures);
     return nullptr;
 }
 
@@ -2785,6 +2847,7 @@ static void InstallGLHooks(HMODULE gl)
             "glRenderbufferStorageMultisample", "glRenderbufferStorageMultisampleEXT",
             "glTexImage2DMultisample", "glTexImage2DMultisampleArray",
             "glGenerateMipmap", "wglSwapIntervalEXT",
+            "glBindTexture", "glDeleteTextures",
         };
         for (const char* nm : kRuntimeNames) {
             PROC p = o_wglGetProcAddress(nm);
@@ -2797,6 +2860,8 @@ static void InstallGLHooks(HMODULE gl)
     InstallByName("glTexParameterf",        (void*)GetProcAddress(gl, "glTexParameterf"));
     InstallByName("glTexParameteri",        (void*)GetProcAddress(gl, "glTexParameteri"));
     InstallByName("glEnable",               (void*)GetProcAddress(gl, "glEnable"));
+    InstallByName("glBindTexture",          (void*)GetProcAddress(gl, "glBindTexture"));
+    InstallByName("glDeleteTextures",       (void*)GetProcAddress(gl, "glDeleteTextures"));
     InstallByName("glTexImage2D",           (void*)GetProcAddress(gl, "glTexImage2D"));
     InstallByName("glRenderbufferStorageMultisample", (void*)GetProcAddress(gl, "glRenderbufferStorageMultisample"));
     InstallByName("glTexImage2DMultisample",          (void*)GetProcAddress(gl, "glTexImage2DMultisample"));
@@ -2906,7 +2971,8 @@ static void WriteSessionJson()
         "  \"msaaClampedTotal\": %ld,\n"
         "  \"adaptOffset\": %.2f,\n"
         "  \"biasVerifyOk\": %ld,\n"
-        "  \"biasVerifyBad\": %ld\n"
+        "  \"biasVerifyBad\": %ld,\n"
+        "  \"bindBiasApplied\": %ld\n"
         "}\n",
         (unsigned long)GetCurrentProcessId(), secs,
         (long)g_sessSamples, (long)act, avg,
@@ -2916,7 +2982,8 @@ static void WriteSessionJson()
         (long)g_largeTexTotal, (long)g_msaaSeenTotal, (long)g_msaaClampedTotal,
         (double)InterlockedCompareExchange(&g_adaptOffsetMilli, 0, 0) / 1000.0,
         (long)InterlockedCompareExchange(&g_biasVerifyOk, 0, 0),
-        (long)InterlockedCompareExchange(&g_biasVerifyBad, 0, 0));
+        (long)InterlockedCompareExchange(&g_biasVerifyBad, 0, 0),
+        (long)InterlockedCompareExchange(&g_bindBiasApplied, 0, 0));
     if (n <= 0) return;
     if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
     if (PathIsReparsePointW(wp)) return; // never truncate through a planted link
@@ -3134,12 +3201,13 @@ static DWORD WINAPI Worker(LPVOID)
         LONG mss = InterlockedExchange(&g_msaaSeen, 0);
         LONG msk = InterlockedExchange(&g_mipSkipped, 0);
 
-        Log("stats: fps=%.1f swaps=%ld worldTex=%ld uiTex=%ld largeTex=%ld msaaSeen=%ld msaaClamped=%ld aniso=%ld cheapMips=%ld samplerBinds=%ld blockedEnables=%ld gapP95Ms=%ld adaptOff=%.3f mipSkipped=%ld biasOk=%ld biasBad=%ld",
+        Log("stats: fps=%.1f swaps=%ld worldTex=%ld uiTex=%ld largeTex=%ld msaaSeen=%ld msaaClamped=%ld aniso=%ld cheapMips=%ld samplerBinds=%ld blockedEnables=%ld gapP95Ms=%ld adaptOff=%.3f mipSkipped=%ld biasOk=%ld biasBad=%ld bindApplied=%ld",
             fps, (long)swaps, (long)g_world, (long)g_ui, (long)lrg, (long)mss, (long)msc,
             (long)g_aniso, (long)g_mip, (long)g_samplerBinds, (long)g_stateBlocked,
             (long)gapP95, (double)adaptOffNow, (long)msk,
             (long)InterlockedCompareExchange(&g_biasVerifyOk, 0, 0),
-            (long)InterlockedCompareExchange(&g_biasVerifyBad, 0, 0));
+            (long)InterlockedCompareExchange(&g_biasVerifyBad, 0, 0),
+            (long)InterlockedCompareExchange(&g_bindBiasApplied, 0, 0));
 
         if (g_cfg.inLogStats) {
             Log("input: rawCalls=%ld rawMouse=%ld filtered=%ld clamped=%ld zeroed=%ld avgDx=%.1f avgDy=%.1f maxD=%ld regDevices=%ld keys=%ld wmInput=%ld",
