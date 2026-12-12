@@ -966,6 +966,7 @@ static volatile LONG g_msaaSeen     = 0;
 struct HookRec { char name[40]; void* target; void* detour; };
 static HookRec          g_recs[MAX_HOOKS];
 static int              g_recCount = 0;
+static void*            g_secondaryOrig[MAX_HOOKS] = {}; // trampolines of secondary-address hooks (never called by detours; primary chains)
 static CRITICAL_SECTION g_hookCs;
 static bool             g_hookCsInit = false;
 
@@ -1007,6 +1008,23 @@ static PFN_glTexParameterf BiasSetFn()
     return (PFN_glTexParameterf)GetProcAddress(g_gl, "glTexParameterf");
 }
 
+typedef void (APIENTRY *PFN_glGetTexParameterfv)(GLenum, GLenum, GLfloat*);
+static volatile LONG g_biasVerifyTotal = 0;
+static volatile LONG g_biasVerifyOk = 0;
+static volatile LONG g_biasVerifyBad = 0;
+static PFN_glGetTexParameterfv ResolveGetTexParamFv()
+{
+    static PFN_glGetTexParameterfv cached = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        if (g_gl) cached = (PFN_glGetTexParameterfv)GetProcAddress(g_gl, "glGetTexParameterfv");
+        if (!cached && o_wglGetProcAddress)
+            cached = (PFN_glGetTexParameterfv)o_wglGetProcAddress("glGetTexParameterfv");
+    }
+    return cached;
+}
+
 static void ApplyBias(GLenum target, GLsizei w, GLsizei h)
 {
     if (w <= 0 || h <= 0) return;
@@ -1030,6 +1048,21 @@ static void ApplyBias(GLenum target, GLsizei w, GLsizei h)
     // (GL_TEXTURE_CUBE_MAP via BiasTarget) is the correct parameter
     // target; face targets are only for image data calls.
     if (set) set(BiasTarget(target), GL_TEXTURE_LOD_BIAS, b);
+
+    // Readback verification (first 512 creations only): confirm the driver
+    // actually stored our bias on the bound texture. Counters land in the
+    // stats line / session JSON as biasOk/biasBad (cumulative).
+    if (set && InterlockedIncrement(&g_biasVerifyTotal) <= 512) {
+        PFN_glGetTexParameterfv getFn = ResolveGetTexParamFv();
+        if (getFn) {
+            GLfloat rb = -999.0f;
+            getFn(BiasTarget(target), GL_TEXTURE_LOD_BIAS, &rb);
+            double diff = (double)rb - (double)b;
+            if (diff < 0) diff = -diff;
+            if (diff < 0.01) InterlockedIncrement(&g_biasVerifyOk);
+            else InterlockedIncrement(&g_biasVerifyBad);
+        }
+    }
 
     if (world) InterlockedIncrement(&g_world);
     else       InterlockedIncrement(&g_ui);
@@ -1206,10 +1239,30 @@ static void* InstallNamed(const char* name, void* target, void* detour, void** o
     EnterCriticalSection(&g_hookCs);
     for (int i = 0; i < g_recCount; ++i) {
         if (strcmp(g_recs[i].name, name) == 0) {
-            void* d = (g_recs[i].target == target) ? g_recs[i].detour : nullptr;
-            if (!d) Log("hook %s: second address %p ignored", name, target);
+            if (g_recs[i].target == target) {
+                LeaveCriticalSection(&g_hookCs);
+                return g_recs[i].detour;
+            }
+            // Second address for the same entry point (export thunk vs.
+            // runtime-resolved dispatch - both reach the same function).
+            // Hook it too: the shared detour chains via the PRIMARY
+            // trampoline (*orig of the first record), so this hook's own
+            // trampoline is stored but intentionally never called.
+            void* result2 = nullptr;
+            MH_STATUS st2 = MH_CreateHook(target, detour, &g_secondaryOrig[i]);
+            if (st2 == MH_OK) {
+                st2 = MH_EnableHook(target);
+                if (st2 == MH_OK || st2 == MH_ERROR_ENABLED) {
+                    result2 = detour;
+                    Log("hooked %s (secondary addr) @ %p", name, target);
+                } else {
+                    Log("MH_EnableHook(%s secondary) failed: %d", name, (int)st2);
+                }
+            } else {
+                Log("MH_CreateHook(%s secondary) failed: %d", name, (int)st2);
+            }
             LeaveCriticalSection(&g_hookCs);
-            return d;
+            return result2;
         }
     }
 
@@ -2719,6 +2772,27 @@ static void InstallGLHooks(HMODULE gl)
     if (gpa) InstallNamed("wglGetProcAddress", gpa, (void*)&Detour_wglGetProcAddress, (void**)&o_wglGetProcAddress);
     if (swap) InstallNamed("wglSwapBuffers", swap, (void*)&Detour_wglSwapBuffers, (void**)&o_wglSwapBuffers);
 
+    // Proactively hook RUNTIME-RESOLVED addresses now (the dispatch pointers
+    // the host actually calls, possibly already cached before our detour
+    // existed). Patching the function entry intercepts cached pointers too.
+    // These become the primary records; export-thunk installs below then
+    // add secondary-address hooks for the GL 1.1 export paths.
+    if (o_wglGetProcAddress) {
+        static const char* kRuntimeNames[] = {
+            "glTexImage2D", "glCompressedTexImage2D", "glTexStorage2D",
+            "glTexParameterf", "glTexParameteri", "glEnable",
+            "glBindSampler", "glSamplerParameterf", "glSamplerParameteri",
+            "glRenderbufferStorageMultisample", "glRenderbufferStorageMultisampleEXT",
+            "glTexImage2DMultisample", "glTexImage2DMultisampleArray",
+            "glGenerateMipmap", "wglSwapIntervalEXT",
+        };
+        for (const char* nm : kRuntimeNames) {
+            PROC p = o_wglGetProcAddress(nm);
+            if (p && p != (PROC)1 && p != (PROC)2 && p != (PROC)3 && p != (PROC)-1)
+                InstallByName(nm, (void*)p);
+        }
+    }
+
     // then export thunks (glTexParameterf must exist before ApplyBias runs)
     InstallByName("glTexParameterf",        (void*)GetProcAddress(gl, "glTexParameterf"));
     InstallByName("glTexParameteri",        (void*)GetProcAddress(gl, "glTexParameteri"));
@@ -2830,7 +2904,9 @@ static void WriteSessionJson()
         "  \"largeTexTotal\": %ld,\n"
         "  \"msaaSeenTotal\": %ld,\n"
         "  \"msaaClampedTotal\": %ld,\n"
-        "  \"adaptOffset\": %.2f\n"
+        "  \"adaptOffset\": %.2f,\n"
+        "  \"biasVerifyOk\": %ld,\n"
+        "  \"biasVerifyBad\": %ld\n"
         "}\n",
         (unsigned long)GetCurrentProcessId(), secs,
         (long)g_sessSamples, (long)act, avg,
@@ -2838,7 +2914,9 @@ static void WriteSessionJson()
         (long)(g_swaps - g_sessStartSwaps),
         (long)g_world, (long)g_ui,
         (long)g_largeTexTotal, (long)g_msaaSeenTotal, (long)g_msaaClampedTotal,
-        (double)InterlockedCompareExchange(&g_adaptOffsetMilli, 0, 0) / 1000.0);
+        (double)InterlockedCompareExchange(&g_adaptOffsetMilli, 0, 0) / 1000.0,
+        (long)InterlockedCompareExchange(&g_biasVerifyOk, 0, 0),
+        (long)InterlockedCompareExchange(&g_biasVerifyBad, 0, 0));
     if (n <= 0) return;
     if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
     if (PathIsReparsePointW(wp)) return; // never truncate through a planted link
@@ -2873,16 +2951,11 @@ static DWORD WINAPI Worker(LPVOID)
         return 0;
     }
 
-    // Install input hooks before GL init: aiming input starts earlier.
-    InstallInputHooks();
-    InstallNetworkHooks();
-
-    GuestTrackerInit();
-    GuiStart(); // GUI must work even without OpenGL (DX/Vulkan hosts)
-    // DNS apply/probe is DEFERRED until after GL hooks are installed below:
-    // probing first blocked this thread for seconds while the host could
-    // resolve (and cache) unhooked GL entry points.
-
+    // GL hooks FIRST (before input/network/guest init): texture creation
+    // races us at process startup - every hook install and the 512KB
+    // Player.log seed read before this point let early textures be
+    // created unhooked and cached for the whole session (field failure:
+    // graphics quality unchanged despite bias counters moving later).
     // Wait for the OpenGL module. Early, tight polling so wglGetProcAddress is
     // hooked before the emulator resolves its GL entry points.
     DWORD lastGuestPollTick = GetTickCount();
@@ -2890,7 +2963,7 @@ static DWORD WINAPI Worker(LPVOID)
         g_gl = GetModuleHandleA("opengl32.dll");
         if (!g_gl) {
             DWORD nowTick = GetTickCount();
-            if (nowTick - lastGuestPollTick >= 250) { // keep guest-package state fresh pre-GL
+            if (nowTick - lastGuestPollTick >= 250) { // keep guest-package state fresh pre-GL (no-op until GuestTrackerInit below seeds it)
                 lastGuestPollTick = nowTick;
                 PollGuestPackageLog();
             }
@@ -2921,6 +2994,15 @@ static DWORD WINAPI Worker(LPVOID)
             InstallGLHooks(g_gl);
         }
     }
+
+    InstallInputHooks();
+    InstallNetworkHooks();
+
+    GuestTrackerInit();
+    GuiStart(); // GUI must work even without OpenGL (DX/Vulkan hosts)
+    // DNS apply/probe is DEFERRED until after GL hooks above: probing first
+    // blocked this thread for seconds while the host could resolve (and
+    // cache) unhooked GL entry points.
 
     if (SnapshotCfg().netEnabled) InterlockedExchange(&g_dnsApplyRequested, 1); // handled in the loop below
     SubclassAllOwnWindows();   // diagnostic window-proc tap (also periodic below)
@@ -3052,10 +3134,12 @@ static DWORD WINAPI Worker(LPVOID)
         LONG mss = InterlockedExchange(&g_msaaSeen, 0);
         LONG msk = InterlockedExchange(&g_mipSkipped, 0);
 
-        Log("stats: fps=%.1f swaps=%ld worldTex=%ld uiTex=%ld largeTex=%ld msaaSeen=%ld msaaClamped=%ld aniso=%ld cheapMips=%ld samplerBinds=%ld blockedEnables=%ld gapP95Ms=%ld adaptOff=%.3f mipSkipped=%ld",
+        Log("stats: fps=%.1f swaps=%ld worldTex=%ld uiTex=%ld largeTex=%ld msaaSeen=%ld msaaClamped=%ld aniso=%ld cheapMips=%ld samplerBinds=%ld blockedEnables=%ld gapP95Ms=%ld adaptOff=%.3f mipSkipped=%ld biasOk=%ld biasBad=%ld",
             fps, (long)swaps, (long)g_world, (long)g_ui, (long)lrg, (long)mss, (long)msc,
             (long)g_aniso, (long)g_mip, (long)g_samplerBinds, (long)g_stateBlocked,
-            (long)gapP95, (double)adaptOffNow, (long)msk);
+            (long)gapP95, (double)adaptOffNow, (long)msk,
+            (long)InterlockedCompareExchange(&g_biasVerifyOk, 0, 0),
+            (long)InterlockedCompareExchange(&g_biasVerifyBad, 0, 0));
 
         if (g_cfg.inLogStats) {
             Log("input: rawCalls=%ld rawMouse=%ld filtered=%ld clamped=%ld zeroed=%ld avgDx=%.1f avgDy=%.1f maxD=%ld regDevices=%ld keys=%ld wmInput=%ld",
